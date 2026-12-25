@@ -1,0 +1,859 @@
+import { randomUUID } from 'node:crypto'
+import { formatYuan, parseYuanToCents, StewardError, sumCents } from './money.js'
+import { JsonStore } from './store.js'
+import { PriceMemory, defaultPriceDbFile } from './price-memory.js'
+import { defaultPreferencesFile } from './preferences.js'
+import { ProfileStore, inventoryEnabled, modeLabel } from './profile.js'
+import { buildDashboard } from './dashboard.js'
+import {
+  assertNoPrivateFields,
+  assertPlainObject,
+  dateInTimeZone,
+  daysBetween,
+  finiteNumber,
+  optionalText,
+  parseCapturedAt,
+  requireDate,
+  requireMonth,
+  requireText,
+} from './validate.js'
+
+export const SLOT_LABEL = { morning: '早市/上午', night: '晚间/夜市', any: '任意时段' }
+export const NOTICE = '本地参考：未联网抓取叮咚或京东，价格、库存和推荐只基于你手动录入的数据；最终以下单结算页和实际库存为准。'
+const ALLOWED_SLOTS = new Set(['morning', 'night', 'any'])
+const ALLOWED_PLATFORMS = new Set(['叮咚', '京东', '线下', '其他'])
+const ALLOWED_SHOPPING_STATUS = new Set(['open', 'bought', 'dropped'])
+const PRICE_MEMORY_ACTIONS = new Set([
+  'price_memory_init',
+  'price_memory_add',
+  'price_memory_query',
+  'price_memory_history',
+  'price_memory_alias_add',
+  'preference_get',
+  'preference_list',
+])
+
+function id(prefix) {
+  return `${prefix}_${randomUUID().slice(0, 8)}`
+}
+
+function norm(value) {
+  return String(value).trim().replace(/\s+/g, ' ').toLowerCase()
+}
+
+function roundQuantity(value) {
+  return Math.round(value * 1000) / 1000
+}
+
+function compareNullableDate(a, b) {
+  if (a === b) return 0
+  if (a === null) return 1
+  if (b === null) return -1
+  return a.localeCompare(b)
+}
+
+export class HomeSteward {
+  constructor({ dataFile, store, now, priceDbFile, preferencesFile, priceMemory, profileFile, profileStore } = {}) {
+    this.store = store || new JsonStore(dataFile)
+    this.now = now || (() => new Date())
+    this.priceDbFile = priceDbFile
+    this.preferencesFile = preferencesFile
+    this.priceMemory = priceMemory
+    this.profileStore = profileStore || new ProfileStore({ file: profileFile, now: this.now })
+  }
+
+  #nowDate() {
+    const value = this.now()
+    const date = value instanceof Date ? value : new Date(value)
+    if (Number.isNaN(date.getTime())) throw new StewardError('INVALID_TIME', '当前时间无效')
+    return date
+  }
+
+  #today(state, date) {
+    return dateInTimeZone(date, state.settings.timezone)
+  }
+
+  #save(state, date) {
+    state.meta.updatedAt = date.toISOString()
+    this.store.save(state)
+  }
+
+  #response(action, summary, data) {
+    return { ok: true, action, summary, data, notice: NOTICE }
+  }
+
+  #memory() {
+    if (!this.priceMemory) {
+      this.priceMemory = new PriceMemory({
+        dbFile: this.priceDbFile || defaultPriceDbFile(),
+        preferencesFile: this.preferencesFile || defaultPreferencesFile(),
+        now: this.now,
+      })
+    }
+    return this.priceMemory
+  }
+
+  dispatch(action, payload = {}) {
+    if (typeof action !== 'string' || !/^[a-z][a-z_]*$/i.test(action.trim())) {
+      throw new StewardError('UNKNOWN_ACTION', '缺少或无法识别 action，请查看 README 的动作列表')
+    }
+    const name = action.trim().toLowerCase().replace(/-/g, '_')
+    const args = assertPlainObject(payload, 'payload')
+    assertNoPrivateFields(args)
+    if (['inventory_add', 'inventory_consume', 'inventory_remove'].includes(name) && this.profileStore.load().mode === 'work') {
+      throw new StewardError('MODE_INVENTORY_DISABLED', '当前是工作模式，不启用冰箱库存；切换到居家模式后再操作。')
+    }
+    if (PRICE_MEMORY_ACTIONS.has(name)) return this.#memory().dispatch(name, args)
+    const handlers = {
+      profile_get: this.profileGet,
+      profile_update: this.profileUpdate,
+      dashboard: this.dashboard,
+      overview: this.overview,
+      budget_set: this.budgetSet,
+      budget_status: this.budgetStatus,
+      expense_add: (data) => this.addTransaction('expense', data),
+      refund_add: (data) => this.addTransaction('refund', data),
+      inventory_add: this.inventoryAdd,
+      inventory_consume: this.inventoryConsume,
+      inventory_remove: this.inventoryRemove,
+      inventory_list: this.inventoryList,
+      reminders: this.reminders,
+      price_add: this.priceAdd,
+      price_list: this.priceList,
+      price_backfill: this.priceBackfill,
+      recipe_add: this.recipeAdd,
+      recipe_list: this.recipeList,
+      recipe_remove: this.recipeRemove,
+      recipe_suggest: this.recipeSuggest,
+      shopping_add: this.shoppingAdd,
+      shopping_list: this.shoppingList,
+      shopping_set_status: this.shoppingSetStatus,
+    }
+    const handler = handlers[name]
+    if (!handler) throw new StewardError('UNKNOWN_ACTION', `未知动作：${action}`)
+    return handler.call(this, args)
+  }
+
+  profileGet() {
+    const profile = this.profileStore.load()
+    return this.#response('profile_get', `当前为${modeLabel(profile.mode)}模式；每月从 ${profile.monthStartDay} 日起算`, { profile })
+  }
+
+  profileUpdate(payload) {
+    const allowed = {}
+    for (const key of ['mode', 'monthStartDay', 'rolePrompt', 'preferences']) if (payload[key] !== undefined) allowed[key] = payload[key]
+    const profile = this.profileStore.update(allowed)
+    return this.#response('profile_update', `已保存小管家设置：${modeLabel(profile.mode)}模式，月起始日 ${profile.monthStartDay} 日`, { profile })
+  }
+
+  dashboard(payload = {}) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const profile = this.profileStore.load()
+    const view = buildDashboard({ state, profile, today, periodOffset: payload.periodOffset })
+    const reminders = this.#reminderData(state, date, today)
+    const budget = this.#budgetStatus(state, today.slice(0, 7))
+    const stockEnabled = inventoryEnabled(profile.mode)
+    const activeInventory = stockEnabled ? state.inventory.filter((item) => item.quantity > 0) : []
+    const data = {
+      today,
+      generatedAt: date.toISOString(),
+      profile,
+      ...view,
+      budget,
+      inventory: activeInventory,
+      alerts: stockEnabled ? { expired: reminders.expired, expiring: reminders.expiring, lowStock: reminders.lowStock } : { expired: [], expiring: [], lowStock: [] },
+      shoppingOpen: state.shoppingList.filter((item) => item.status === 'open'),
+      recipeCount: state.recipes.length,
+      transactionCount: state.transactions.length,
+    }
+    return this.#response('dashboard', `${view.period.label}：${view.activeDays} 天有记录，共 ${view.totalActions} 条本地活动；${stockEnabled ? `冰箱 ${activeInventory.length} 项` : '工作模式不启用库存'}`, data)
+  }
+
+  #budgetStatus(state, month) {
+    const transactions = state.transactions.filter((item) => String(item.date).startsWith(`${month}-`))
+    const spentCents = sumCents(
+      transactions.filter((item) => item.type === 'expense'),
+    ) - sumCents(
+      transactions.filter((item) => item.type === 'refund'),
+    )
+    const budget = state.budgets[month] || null
+    const totalCents = budget?.totalCents ?? null
+    const remainingCents = totalCents === null ? null : totalCents - spentCents
+    const categories = new Map()
+    for (const item of transactions) {
+      const signed = item.type === 'refund' ? -item.amountCents : item.amountCents
+      categories.set(item.category, (categories.get(item.category) || 0) + signed)
+    }
+    return {
+      month,
+      budgetSet: budget !== null,
+      totalCents,
+      totalText: totalCents === null ? null : formatYuan(totalCents),
+      spentCents,
+      spentText: formatYuan(spentCents),
+      remainingCents,
+      remainingText: remainingCents === null ? null : formatYuan(remainingCents),
+      overBudget: remainingCents !== null && remainingCents < 0,
+      overByCents: remainingCents !== null && remainingCents < 0 ? -remainingCents : 0,
+      categories: [...categories.entries()]
+        .map(([category, amountCents]) => ({ category, amountCents, amountText: formatYuan(amountCents) }))
+        .sort((a, b) => b.amountCents - a.amountCents),
+      budgetNote: budget?.note || '',
+    }
+  }
+
+  #inventoryView(item, state, today) {
+    const daysLeft = item.expiresAt ? daysBetween(today, item.expiresAt) : null
+    const expired = daysLeft !== null && daysLeft < 0
+    const expiring = daysLeft !== null && daysLeft >= 0 && daysLeft <= state.settings.expiryWarnDays
+    const lowStock = item.minQuantity > 0 && item.quantity <= item.minQuantity
+    return {
+      ...item,
+      daysLeft,
+      expired,
+      expiring,
+      lowStock,
+      outOfStock: item.quantity <= 0,
+    }
+  }
+
+  #priceView(state, snapshot, date) {
+    const ageHours = Math.max(0, (date.getTime() - Date.parse(snapshot.capturedAt)) / 3_600_000)
+    const maxAgeHours =
+      state.settings.referenceMaxAgeHours[snapshot.platform] ?? state.settings.referenceMaxAgeHours.default
+    return {
+      ...snapshot,
+      priceMinText: formatYuan(snapshot.priceMinCents),
+      priceMaxText: formatYuan(snapshot.priceMaxCents),
+      actualPriceText: snapshot.actualPriceCents === null ? null : formatYuan(snapshot.actualPriceCents),
+      ageHours: Math.round(ageHours * 10) / 10,
+      maxAgeHours,
+      stale: ageHours > maxAgeHours,
+      actualOutsideRange:
+        snapshot.actualPriceCents !== null &&
+        (snapshot.actualPriceCents < snapshot.priceMinCents || snapshot.actualPriceCents > snapshot.priceMaxCents),
+    }
+  }
+
+  #reminderData(state, date, today) {
+    const inventory = state.inventory
+      .filter((item) => item.quantity > 0)
+      .map((item) => this.#inventoryView(item, state, today))
+    return {
+      expired: inventory.filter((item) => item.expired),
+      expiring: inventory.filter((item) => item.expiring),
+      lowStock: inventory.filter((item) => item.lowStock),
+      stalePrices: state.priceSnapshots
+        .map((item) => this.#priceView(state, item, date))
+        .filter((item) => item.stale),
+    }
+  }
+
+  #addInventory(state, input, date) {
+    const today = this.#today(state, date)
+    const name = requireText(input.name, '食材名称')
+    const unit = requireText(input.unit, '单位', { max: 20 })
+    const quantity = finiteNumber(input.quantity, '数量', { min: 0, exclusiveMin: true, max: 1_000_000 })
+    const minQuantity =
+      input.minQuantity === undefined
+        ? undefined
+        : finiteNumber(input.minQuantity, '低库存阈值', { min: 0, max: 1_000_000 })
+    const expiresAt = input.expiresAt ? requireDate(input.expiresAt, '到期日') : null
+    const location = optionalText(input.location, '存放位置', { max: 40 }) || '冰箱'
+    const note = optionalText(input.note, '备注', { max: 300 })
+    let item = state.inventory.find(
+      (candidate) =>
+        norm(candidate.name) === norm(name) &&
+        norm(candidate.unit) === norm(unit) &&
+        candidate.expiresAt === expiresAt &&
+        norm(candidate.location) === norm(location),
+    )
+    if (item) {
+      item.quantity = roundQuantity(item.quantity + quantity)
+      if (minQuantity !== undefined) item.minQuantity = minQuantity
+      if (note) item.note = note
+      item.updatedAt = date.toISOString()
+    } else {
+      item = {
+        id: id('inv'),
+        name,
+        quantity: roundQuantity(quantity),
+        unit,
+        expiresAt,
+        minQuantity: minQuantity ?? 0,
+        location,
+        note,
+        source: 'manual',
+        createdAt: date.toISOString(),
+        updatedAt: date.toISOString(),
+      }
+      state.inventory.push(item)
+    }
+    return this.#inventoryView(item, state, today)
+  }
+
+  #latestPrice(state, itemName) {
+    return (
+      state.priceSnapshots
+        .filter((item) => norm(item.itemName) === norm(itemName))
+        .sort((a, b) => b.capturedAt.localeCompare(a.capturedAt))[0] || null
+    )
+  }
+
+  #recommend(state, today, date, { limit = 3, maxMissing = Infinity } = {}) {
+    const activeInventory = state.inventory.filter(
+      (item) => item.quantity > 0 && (!item.expiresAt || item.expiresAt >= today),
+    )
+    const results = state.recipes
+      .map((recipe) => {
+        const missing = []
+        const optionalMissing = []
+        const usesExpiring = []
+        let matchedRequired = 0
+        for (const ingredient of recipe.ingredients) {
+          const lots = activeInventory.filter(
+            (item) => norm(item.name) === norm(ingredient.name) && norm(item.unit) === norm(ingredient.unit),
+          )
+          const available = roundQuantity(lots.reduce((total, item) => total + item.quantity, 0))
+          const enough = available + 1e-9 >= ingredient.quantity
+          if (enough) {
+            if (!ingredient.optional) matchedRequired += 1
+            if (lots.some((item) => item.expiresAt && daysBetween(today, item.expiresAt) <= state.settings.expiryWarnDays)) {
+              usesExpiring.push(ingredient.name)
+            }
+            continue
+          }
+          const latest = this.#latestPrice(state, ingredient.name)
+          const entry = {
+            name: ingredient.name,
+            quantity: ingredient.quantity,
+            unit: ingredient.unit,
+            availableQuantity: available,
+            shortQuantity: roundQuantity(Math.max(0, ingredient.quantity - available)),
+            optional: Boolean(ingredient.optional),
+            referencePrice: latest ? this.#priceView(state, latest, date) : null,
+          }
+          if (ingredient.optional) optionalMissing.push(entry)
+          else missing.push(entry)
+        }
+        const requiredTotal = recipe.ingredients.filter((item) => !item.optional).length
+        return {
+          id: recipe.id,
+          title: recipe.title,
+          source: recipe.source,
+          canCook: missing.length === 0,
+          matchedRequired,
+          requiredTotal,
+          missingCount: missing.length,
+          missing,
+          optionalMissing,
+          usesExpiring: [...new Set(usesExpiring)],
+          note: recipe.note || '',
+        }
+      })
+      .filter((recipe) => recipe.missingCount <= maxMissing)
+      .sort(
+        (a, b) =>
+          a.missingCount - b.missingCount ||
+          b.usesExpiring.length - a.usesExpiring.length ||
+          b.matchedRequired - a.matchedRequired ||
+          a.title.localeCompare(b.title, 'zh-CN'),
+      )
+    return results.slice(0, limit)
+  }
+
+  overview() {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const profile = this.profileStore.load()
+    const stockEnabled = inventoryEnabled(profile.mode)
+    const month = today.slice(0, 7)
+    const budget = this.#budgetStatus(state, month)
+    const reminders = this.#reminderData(state, date, today)
+    const recipes = this.#recommend(state, today, date, { limit: 3 })
+    const openShopping = state.shoppingList.filter((item) => item.status === 'open')
+    const activeInventory = state.inventory.filter((item) => item.quantity > 0)
+    const budgetLine = budget.budgetSet
+      ? `本月预算 ${budget.totalText}，已花 ${budget.spentText}，${budget.overBudget ? `超支 ${formatYuan(budget.overByCents)}` : `剩余 ${budget.remainingText}`}`
+      : `本月已花 ${budget.spentText}，尚未设置预算`
+    const recipeLine = recipes.length
+      ? recipes.map((recipe) => `${recipe.title}${recipe.canCook ? '（可做）' : `（缺 ${recipe.missingCount} 样）`}`).join('、')
+      : '还没有菜谱'
+    const lines = [
+      budgetLine,
+      ...(stockEnabled ? [`冰箱 ${activeInventory.length} 项有库存；${reminders.expired.length + reminders.expiring.length} 项过期/临期；${reminders.lowStock.length} 项低库存`] : ['工作模式：不启用冰箱库存']),
+      `待买 ${openShopping.length} 项：${['morning', 'night', 'any'].map((slot) => `${SLOT_LABEL[slot]} ${openShopping.filter((item) => item.slot === slot).length}`).join('，')}`,
+      `推荐：${recipeLine}`,
+    ]
+    return this.#response('overview', lines.join('；'), {
+      today,
+      budget,
+      inventory: stockEnabled ? { activeCount: activeInventory.length, expired: reminders.expired, expiring: reminders.expiring, lowStock: reminders.lowStock } : { enabled: false, activeCount: 0, expired: [], expiring: [], lowStock: [] },
+      shopping: openShopping.length,
+      recipes,
+      stalePriceCount: reminders.stalePrices.length,
+    })
+  }
+
+  budgetSet(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const month = payload.month ? requireMonth(payload.month) : this.#today(state, date).slice(0, 7)
+    const totalCents = parseYuanToCents(payload.totalYuan, '月总预算', { allowZero: true })
+    const note = optionalText(payload.note, '预算备注', { max: 300 })
+    state.budgets[month] = { totalCents, note, updatedAt: date.toISOString() }
+    this.#save(state, date)
+    const budget = this.#budgetStatus(state, month)
+    return this.#response('budget_set', `${month} 月预算设为 ${formatYuan(totalCents)}；当前已花 ${budget.spentText}`, { budget })
+  }
+
+  budgetStatus(payload) {
+    const state = this.store.load()
+    const month = payload.month ? requireMonth(payload.month) : this.#today(state, this.#nowDate()).slice(0, 7)
+    const budget = this.#budgetStatus(state, month)
+    const summary = budget.budgetSet
+      ? `${month}：预算 ${budget.totalText}，已花 ${budget.spentText}，${budget.overBudget ? `超支 ${formatYuan(budget.overByCents)}` : `剩余 ${budget.remainingText}`}`
+      : `${month}：已花 ${budget.spentText}，未设置预算`
+    return this.#response('budget_status', summary, { budget })
+  }
+
+  addTransaction(kind, payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const bookingDate = payload.date ? requireDate(payload.date, '记账日期') : today
+    const amountCents = parseYuanToCents(payload.amountYuan, kind === 'refund' ? '退款金额' : '支出金额')
+    const category = optionalText(payload.category, '分类', { max: 30 }) || '未分类'
+    const note = optionalText(payload.note, '备注', { max: 500 })
+    const transaction = {
+      id: id('tx'),
+      type: kind,
+      date: bookingDate,
+      amountCents,
+      category,
+      note,
+      source: 'manual',
+      createdAt: date.toISOString(),
+    }
+    state.transactions.push(transaction)
+    this.#save(state, date)
+    const month = bookingDate.slice(0, 7)
+    const budget = this.#budgetStatus(state, month)
+    const budgetSuffix = budget.budgetSet
+      ? budget.overBudget
+        ? `${month} 超支 ${formatYuan(budget.overByCents)}`
+        : `${month} 剩余 ${budget.remainingText}`
+      : `${month} 已花 ${budget.spentText}`
+    const summary = `${kind === 'refund' ? '退款' : '支出'} ${formatYuan(amountCents)}（${category}）记入 ${bookingDate}；${budgetSuffix}`
+    return this.#response(kind === 'refund' ? 'refund_add' : 'expense_add', summary, { transaction, budget })
+  }
+
+  inventoryAdd(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const item = this.#addInventory(state, payload, date)
+    this.#save(state, date)
+    return this.#response(
+      'inventory_add',
+      `入库：${item.name} ${item.quantity}${item.unit}${item.expiresAt ? `，到期 ${item.expiresAt}` : ''}${item.lowStock ? '（已达低库存阈值）' : ''}`,
+      { item },
+    )
+  }
+
+  inventoryConsume(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const name = requireText(payload.name, '食材名称')
+    const quantity = finiteNumber(payload.quantity, '消耗数量', { min: 0, exclusiveMin: true, max: 1_000_000 })
+    const unit = payload.unit ? requireText(payload.unit, '单位', { max: 20 }) : null
+    const lots = state.inventory
+      .filter(
+        (item) =>
+          item.quantity > 0 &&
+          norm(item.name) === norm(name) &&
+          (!unit || norm(item.unit) === norm(unit)),
+      )
+      .sort((a, b) => compareNullableDate(a.expiresAt, b.expiresAt))
+    const available = roundQuantity(lots.reduce((total, item) => total + item.quantity, 0))
+    if (available + 1e-9 < quantity) {
+      throw new StewardError('INSUFFICIENT_STOCK', `${name} 当前库存只有 ${available}${unit || (lots[0]?.unit ?? '')}，不能消耗 ${quantity}`)
+    }
+    let remaining = quantity
+    const consumedFrom = []
+    for (const lot of lots) {
+      if (remaining <= 1e-9) break
+      const take = Math.min(lot.quantity, remaining)
+      lot.quantity = roundQuantity(lot.quantity - take)
+      lot.updatedAt = date.toISOString()
+      remaining = roundQuantity(remaining - take)
+      consumedFrom.push({ id: lot.id, name: lot.name, quantity: take, unit: lot.unit, expiresAt: lot.expiresAt })
+    }
+    this.#save(state, date)
+    const displayUnit = unit || consumedFrom[0]?.unit || ''
+    return this.#response(
+      'inventory_consume',
+      `已消耗 ${name} ${quantity}${displayUnit}（${consumedFrom.length} 个批次，优先用到期早的）`,
+      { consumedFrom, remainingQuantity: roundQuantity(available - quantity) },
+    )
+  }
+
+  inventoryRemove(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const index = state.inventory.findIndex((item) => item.id === payload.id)
+    if (index < 0) throw new StewardError('NOT_FOUND', `找不到库存记录：${payload.id}`)
+    const [removed] = state.inventory.splice(index, 1)
+    this.#save(state, date)
+    return this.#response('inventory_remove', `已删除库存记录：${removed.name} ${removed.quantity}${removed.unit}`, { removed })
+  }
+
+  inventoryList(payload) {
+    if (this.profileStore.load().mode === 'work') {
+      return this.#response('inventory_list', '当前是工作模式，不启用冰箱库存', { items: [], enabled: false })
+    }
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const includeZero = payload.includeZero === true
+    const items = state.inventory
+      .filter((item) => includeZero || item.quantity > 0)
+      .map((item) => this.#inventoryView(item, state, today))
+      .sort((a, b) => compareNullableDate(a.expiresAt, b.expiresAt) || a.name.localeCompare(b.name, 'zh-CN'))
+    const summary = items.length
+      ? `库存 ${items.length} 条：${items.slice(0, 8).map((item) => `${item.name} ${item.quantity}${item.unit}${item.expiresAt ? `（${item.expiresAt}）` : ''}`).join('、')}${items.length > 8 ? ' 等' : ''}`
+      : '当前没有库存记录'
+    return this.#response('inventory_list', summary, { items })
+  }
+
+  reminders() {
+    if (this.profileStore.load().mode === 'work') {
+      return this.#response('reminders', '当前是工作模式，不启用冰箱库存提醒', { expired: [], expiring: [], lowStock: [], stalePrices: [] })
+    }
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const data = this.#reminderData(state, date, today)
+    const lines = []
+    if (data.expired.length) lines.push(`已过期：${data.expired.map((item) => `${item.name}（${item.expiresAt}）`).join('、')}`)
+    if (data.expiring.length) {
+      lines.push(`即将到期：${data.expiring.map((item) => `${item.name}（${item.daysLeft === 0 ? '今天到期' : `还有 ${item.daysLeft} 天`}）`).join('、')}`)
+    }
+    if (data.lowStock.length) lines.push(`低库存：${data.lowStock.map((item) => `${item.name} 剩 ${item.quantity}${item.unit}`).join('、')}`)
+    if (data.stalePrices.length) lines.push(`参考价已过期：${data.stalePrices.length} 条，仅作历史参考`)
+    return this.#response('reminders', lines.length ? lines.join('；') : '暂无到期、低库存或过期参考价提醒', data)
+  }
+
+  priceAdd(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const itemName = requireText(payload.itemName, '商品名')
+    const platform = payload.platform === undefined ? '其他' : requireText(payload.platform, '平台', { max: 20 })
+    if (!ALLOWED_PLATFORMS.has(platform)) {
+      throw new StewardError('INVALID_PLATFORM', `平台只支持：${[...ALLOWED_PLATFORMS].join('、')}`)
+    }
+    const source = payload.source === undefined ? 'manual' : String(payload.source)
+    if (source !== 'manual') throw new StewardError('INVALID_SOURCE', '首版只接受 source=manual 的手动记录，不自动抓取')
+    const addressTag = payload.addressTag
+      ? requireText(payload.addressTag, '地址标签', { max: 20 })
+      : requireText(state.settings.defaultAddressTag, '地址标签', { max: 20 })
+    const slot = payload.slot === undefined ? 'any' : String(payload.slot)
+    if (!ALLOWED_SLOTS.has(slot)) throw new StewardError('INVALID_SLOT', 'slot 只能是 morning、night 或 any')
+    const priceMinCents = parseYuanToCents(payload.priceMinYuan, '参考价下限')
+    const priceMaxCents =
+      payload.priceMaxYuan === undefined || payload.priceMaxYuan === null || payload.priceMaxYuan === ''
+        ? priceMinCents
+        : parseYuanToCents(payload.priceMaxYuan, '参考价上限')
+    if (priceMaxCents < priceMinCents) throw new StewardError('INVALID_RANGE', '参考价上限不能低于下限')
+    const actualPriceCents =
+      payload.actualPriceYuan === undefined || payload.actualPriceYuan === null || payload.actualPriceYuan === ''
+        ? null
+        : parseYuanToCents(payload.actualPriceYuan, '实际支付价')
+    const capturedAt = parseCapturedAt(payload.capturedAt, date)
+    const spec = optionalText(payload.spec, '规格', { max: 80 })
+    const note = optionalText(payload.note, '备注', { max: 300 })
+    const snapshot = {
+      id: id('price'),
+      itemName,
+      platform,
+      addressTag,
+      slot,
+      capturedAt,
+      source: 'manual',
+      priceMinCents,
+      priceMaxCents,
+      actualPriceCents,
+      actualRecordedAt: actualPriceCents === null ? null : date.toISOString(),
+      spec,
+      note,
+    }
+    state.priceSnapshots.push(snapshot)
+    this.#save(state, date)
+    const view = this.#priceView(state, snapshot, date)
+    return this.#response(
+      'price_add',
+      `已记录 ${itemName}（${platform}·${addressTag}·${SLOT_LABEL[slot]}）参考价 ${view.priceMinText}${view.priceMaxCents === view.priceMinCents ? '' : `–${view.priceMaxText}`}${view.stale ? '；该记录已超过保鲜时限，仅作历史参考' : ''}`,
+      { snapshot: view },
+    )
+  }
+
+  priceList(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const itemName = payload.itemName ? requireText(payload.itemName, '商品名') : null
+    const platform = payload.platform ? requireText(payload.platform, '平台', { max: 20 }) : null
+    let entries = state.priceSnapshots
+    if (itemName) entries = entries.filter((item) => norm(item.itemName) === norm(itemName))
+    if (platform) entries = entries.filter((item) => item.platform === platform)
+    let items = entries
+      .map((item) => this.#priceView(state, item, date))
+      .sort(
+        (a, b) =>
+          b.capturedAt.localeCompare(a.capturedAt) ||
+          Number(a.stale) - Number(b.stale) ||
+          a.platform.localeCompare(b.platform, 'zh-CN'),
+      )
+    if (payload.includeStale === false) items = items.filter((item) => !item.stale)
+    const staleCount = items.filter((item) => item.stale).length
+    const summary = items.length
+      ? `参考价 ${items.length} 条${staleCount ? `（其中 ${staleCount} 条已过期，仅作历史参考）` : ''}；最近：${items[0].itemName} ${items[0].priceMinText}${items[0].priceMaxCents === items[0].priceMinCents ? '' : `–${items[0].priceMaxText}`} @ ${items[0].platform}`
+      : '没有匹配的参考价记录'
+    return this.#response('price_list', summary, { items, staleCount })
+  }
+
+  priceBackfill(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const snapshot = state.priceSnapshots.find((item) => item.id === payload.id)
+    if (!snapshot) throw new StewardError('NOT_FOUND', `找不到参考价记录：${payload.id}`)
+    snapshot.actualPriceCents = parseYuanToCents(payload.actualPriceYuan, '实际支付价')
+    snapshot.actualRecordedAt = date.toISOString()
+    this.#save(state, date)
+    const view = this.#priceView(state, snapshot, date)
+    return this.#response(
+      'price_backfill',
+      `已回填 ${snapshot.itemName} 实际支付价 ${view.actualPriceText}${view.actualOutsideRange ? '（超出原参考区间）' : ''}`,
+      { snapshot: view },
+    )
+  }
+
+  recipeAdd(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const title = requireText(payload.title, '菜名', { max: 80 })
+    if (state.recipes.some((item) => norm(item.title) === norm(title))) {
+      throw new StewardError('DUPLICATE_RECIPE', `菜谱《${title}》已存在；如需重录可先 recipe_remove`)
+    }
+    if (!Array.isArray(payload.ingredients) || payload.ingredients.length === 0) {
+      throw new StewardError('INVALID_INGREDIENTS', 'ingredients 至少需要一项食材')
+    }
+    const ingredients = payload.ingredients.map((raw, index) => {
+      const item = assertPlainObject(raw, `ingredients[${index}]`)
+      return {
+        name: requireText(item.name, `第 ${index + 1} 项食材名称`),
+        quantity: finiteNumber(item.quantity, `第 ${index + 1} 项食材数量`, { min: 0, exclusiveMin: true, max: 1_000_000 }),
+        unit: requireText(item.unit, `第 ${index + 1} 项食材单位`, { max: 20 }),
+        optional: item.optional === true,
+      }
+    })
+    const rawSteps = payload.steps
+    const steps = Array.isArray(rawSteps)
+      ? rawSteps.map((step, index) => requireText(step, `第 ${index + 1} 步`, { max: 500 }))
+      : typeof rawSteps === 'string'
+        ? rawSteps.split(/\r?\n/).map((step) => step.trim()).filter(Boolean)
+        : []
+    const source = optionalText(payload.source, '菜谱来源', { max: 40 }) || '家常菜谱'
+    const note = optionalText(payload.note, '备注', { max: 500 })
+    const recipe = {
+      id: id('recipe'),
+      title,
+      source,
+      ingredients,
+      steps,
+      note,
+      createdAt: date.toISOString(),
+    }
+    state.recipes.push(recipe)
+    this.#save(state, date)
+    return this.#response('recipe_add', `已保存菜谱《${title}》（来源：${source}，${ingredients.length} 项食材）`, { recipe })
+  }
+
+  recipeList() {
+    const state = this.store.load()
+    return this.#response(
+      'recipe_list',
+      state.recipes.length ? `共 ${state.recipes.length} 道菜谱：${state.recipes.map((item) => item.title).join('、')}` : '还没有菜谱',
+      { recipes: state.recipes },
+    )
+  }
+
+  recipeRemove(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const index = state.recipes.findIndex((item) => item.id === payload.id)
+    if (index < 0) throw new StewardError('NOT_FOUND', `找不到菜谱：${payload.id}`)
+    const [removed] = state.recipes.splice(index, 1)
+    this.#save(state, date)
+    return this.#response('recipe_remove', `已删除菜谱《${removed.title}》`, { removed })
+  }
+
+  recipeSuggest(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const limit = payload.limit === undefined ? 3 : finiteNumber(payload.limit, 'limit', { min: 1, max: 10 })
+    const maxMissing =
+      payload.maxMissing === undefined ? Infinity : finiteNumber(payload.maxMissing, 'maxMissing', { min: 0, max: 99 })
+    const recipes = this.#recommend(state, today, date, { limit: Math.floor(limit), maxMissing })
+    let summary
+    if (!state.recipes.length) summary = '还没有菜谱，请先添加菜谱'
+    else if (!recipes.length) summary = `没有缺少不超过 ${maxMissing} 样食材的菜谱`
+    else {
+      summary = recipes
+        .map((recipe) => {
+          if (recipe.canCook) return `${recipe.title}（现有食材可做${recipe.optionalMissing.length ? `，可选缺 ${recipe.optionalMissing.length} 样` : ''}）`
+          return `${recipe.title}（缺：${recipe.missing.map((item) => `${item.name} ${item.shortQuantity}${item.unit}`).join('、')}）`
+        })
+        .join('；')
+    }
+    return this.#response('recipe_suggest', summary, {
+      today,
+      recipes,
+      note: '仅按本地未过期库存与已录入菜谱匹配，不代表叮咚/京东有货。',
+    })
+  }
+
+  shoppingAdd(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const name = requireText(payload.name, '待买商品')
+    const quantity = payload.quantity === undefined ? 1 : finiteNumber(payload.quantity, '数量', { min: 0, exclusiveMin: true, max: 1_000_000 })
+    const unit = payload.unit === undefined ? '份' : requireText(payload.unit, '单位', { max: 20 })
+    const slot = payload.slot === undefined ? 'any' : String(payload.slot)
+    if (!ALLOWED_SLOTS.has(slot)) throw new StewardError('INVALID_SLOT', 'slot 只能是 morning、night 或 any')
+    const note = optionalText(payload.note, '备注', { max: 300 })
+    let item = state.shoppingList.find(
+      (candidate) =>
+        candidate.status === 'open' &&
+        norm(candidate.name) === norm(name) &&
+        norm(candidate.unit) === norm(unit) &&
+        candidate.slot === slot,
+    )
+    if (item) {
+      item.quantity = roundQuantity(item.quantity + quantity)
+      if (note) item.note = note
+      item.updatedAt = date.toISOString()
+    } else {
+      item = {
+        id: id('shop'),
+        name,
+        quantity: roundQuantity(quantity),
+        unit,
+        slot,
+        status: 'open',
+        note,
+        actualPriceCents: null,
+        purchasedAt: null,
+        createdAt: date.toISOString(),
+        updatedAt: date.toISOString(),
+      }
+      state.shoppingList.push(item)
+    }
+    this.#save(state, date)
+    return this.#response(
+      'shopping_add',
+      `加入待买：${item.name} ${item.quantity}${item.unit}（${SLOT_LABEL[slot]}）`,
+      { item: this.#shoppingView(state, item, date) },
+    )
+  }
+
+  #shoppingView(state, item, date) {
+    const latest = this.#latestPrice(state, item.name)
+    return { ...item, referencePrice: latest ? this.#priceView(state, latest, date) : null }
+  }
+
+  shoppingList(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const status = payload.status === undefined ? 'open' : String(payload.status)
+    if (!['open', 'bought', 'dropped', 'all'].includes(status)) {
+      throw new StewardError('INVALID_STATUS', 'status 只能是 open、bought、dropped 或 all')
+    }
+    const items = state.shoppingList
+      .filter((item) => status === 'all' || item.status === status)
+      .map((item) => this.#shoppingView(state, item, date))
+    const groups = { morning: [], night: [], any: [] }
+    for (const item of items.filter((entry) => entry.status === 'open')) groups[item.slot].push(item)
+    const open = items.filter((entry) => entry.status === 'open')
+    const summary = open.length
+      ? `待买 ${open.length} 项：${['morning', 'night', 'any'].map((slot) => `${SLOT_LABEL[slot]} ${groups[slot].length}`).join('，')}`
+      : `没有 ${status === 'open' ? '待买' : status} 状态的采购项`
+    return this.#response('shopping_list', summary, { status, items, groups })
+  }
+
+  shoppingSetStatus(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const status = String(payload.status || '')
+    if (!ALLOWED_SHOPPING_STATUS.has(status)) {
+      throw new StewardError('INVALID_STATUS', 'status 只能是 open、bought 或 dropped')
+    }
+    const index = state.shoppingList.findIndex((item) => item.id === payload.id)
+    if (index < 0) throw new StewardError('NOT_FOUND', `找不到采购项：${payload.id}`)
+    const item = state.shoppingList[index]
+    if (status === 'bought' && item.status === 'bought') {
+      throw new StewardError('ALREADY_BOUGHT', '该项已标记买到，避免重复回填库存或金额')
+    }
+    if (status === 'open') {
+      item.status = 'open'
+      item.actualPriceCents = null
+      item.purchasedAt = null
+      item.updatedAt = date.toISOString()
+      this.#save(state, date)
+      return this.#response('shopping_set_status', `已把 ${item.name} 恢复为待买`, { item: this.#shoppingView(state, item, date) })
+    }
+    if (status === 'dropped') {
+      item.status = 'dropped'
+      item.updatedAt = date.toISOString()
+      this.#save(state, date)
+      return this.#response('shopping_set_status', `已放弃购买 ${item.name}`, { item: this.#shoppingView(state, item, date) })
+    }
+    const actualPriceCents =
+      payload.actualPriceYuan === undefined || payload.actualPriceYuan === null || payload.actualPriceYuan === ''
+        ? null
+        : parseYuanToCents(payload.actualPriceYuan, '实际支付价')
+    item.status = 'bought'
+    item.actualPriceCents = actualPriceCents
+    item.purchasedAt = date.toISOString()
+    item.updatedAt = date.toISOString()
+    let addedInventory = null
+    if (payload.addToInventory === true) {
+      addedInventory = this.#addInventory(
+        state,
+        {
+          name: payload.inventoryName || item.name,
+          quantity: item.quantity,
+          unit: payload.inventoryUnit || item.unit,
+          expiresAt: payload.expiresAt,
+          minQuantity: payload.minQuantity,
+          location: payload.location,
+          note: payload.note,
+        },
+        date,
+      )
+    }
+    this.#save(state, date)
+    const extra = addedInventory ? `，并入库 ${addedInventory.quantity}${addedInventory.unit}` : ''
+    return this.#response(
+      'shopping_set_status',
+      `已买到 ${item.name}${actualPriceCents === null ? '' : `，实付 ${formatYuan(actualPriceCents)}`}${extra}`,
+      { item: this.#shoppingView(state, item, date), addedInventory },
+    )
+  }
+}
+
+export function createSteward(options) {
+  return new HomeSteward(options)
+}

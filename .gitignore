@@ -1,0 +1,25 @@
+# Local user data — never commit
+data/
+plans/
+archive/
+ocr-prototype/
+cookbook-test/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.log
+*.bak
+.env
+.env.*
+
+# Runtime output
+node_modules/
+coverage/
+dist/
+*.tgz
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

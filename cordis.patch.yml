@@ -1,0 +1,14 @@
+# bluefish/home-steward 挂载层（bundle patch）。
+#
+# 宿主组合时按这里把插件插进会话；没有本条目，装了也不会生效（env-doctor
+# 的 activation 检查看的就是 patch 层有没有提及插件）。同 id + 同 name 的
+# 条目在用户层 cordis.patch.yml 里是替换语义，可用于覆盖配置。装进 profile
+# 后重启宿主生效。
+#
+# config 里的字段由插件入口的 Config Schema 校验；Loader 元数据（id/name/
+# disabled/inject 等）必须保持字面量，不要用 !!js 表达式（disabled 用 !!js
+# 会恒为真值，插件永远被禁用）。
+
+- insert:
+    - id: bluefish-home-steward
+      name: '@bluefish/dsh-home-steward'

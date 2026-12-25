@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "policy": "dsh-plugin-naming/v1",
+  "plugin": {
+    "namespace": "bluefish",
+    "name": "home-steward",
+    "coordinate": "bluefish/home-steward",
+    "packageName": "@bluefish/dsh-home-steward"
+  },
+  "names": {
+    "pluginNames": [
+      "home-steward"
+    ],
+    "loaderIds": [
+      "bluefish-home-steward"
+    ],
+    "services": [
+      "bluefishHomeStewardIndex"
+    ],
+    "tools": [
+      "bluefish_home_steward_query"
+    ],
+    "commands": [
+      "bluefish-home-steward"
+    ],
+    "skills": [
+      "bluefish-home-steward"
+    ],
+    "skillProviders": [
+      "bluefish-home-steward-filesystem"
+    ],
+    "events": [
+      "bluefish-home-steward/ready"
+    ],
+    "settingsNamespaces": [
+      "bluefish-home-steward"
+    ],
+    "routes": [
+      {
+        "kind": "exact",
+        "path": "/api/plugins/bluefish-home-steward/query"
+      }
+    ]
+  }
+}
