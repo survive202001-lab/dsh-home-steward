@@ -3,9 +3,17 @@ import { formatYuan, parseYuanToCents, StewardError, sumCents } from './money.js
 import { JsonStore } from './store.js'
 import { PriceMemory, defaultPriceDbFile } from './price-memory.js'
 import { defaultPreferencesFile } from './preferences.js'
-import { ProfileStore, inventoryEnabled, modeLabel } from './profile.js'
+import { ProfileStore, healthMealAvailable, inventoryEnabled, modeLabel, workUsageEnabled } from './profile.js'
 import { buildDashboard } from './dashboard.js'
 import { loadHowToCookRecipes } from './howtocook.js'
+import {
+  HEALTH_GROUPS,
+  WORK_PLAN_LABELS,
+  healthCheck as evaluateHealth,
+  loadUsageSnapshot,
+  normalizeWorkUsagePlan,
+  reviewWorkUsage,
+} from './vnext.js'
 import {
   assertNoPrivateFields,
   assertPlainObject,
@@ -117,13 +125,14 @@ function compareNullableDate(a, b) {
 }
 
 export class HomeSteward {
-  constructor({ dataFile, store, now, priceDbFile, preferencesFile, priceMemory, profileFile, profileStore, builtInRecipes = [] } = {}) {
+  constructor({ dataFile, store, now, priceDbFile, preferencesFile, priceMemory, profileFile, profileStore, usageFile = process.env.HOME_STEWARD_USAGE_FILE || null, builtInRecipes = [] } = {}) {
     this.store = store || new JsonStore(dataFile)
     this.now = now || (() => new Date())
     this.priceDbFile = priceDbFile
     this.preferencesFile = preferencesFile
     this.priceMemory = priceMemory
     this.profileStore = profileStore || new ProfileStore({ file: profileFile, now: this.now })
+    this.usageFile = usageFile
     this.builtInRecipes = Array.isArray(builtInRecipes) ? builtInRecipes : []
   }
 
@@ -172,6 +181,12 @@ export class HomeSteward {
     if (['inventory_add', 'inventory_consume', 'inventory_remove'].includes(name) && this.profileStore.load().mode === 'work') {
       throw new StewardError('MODE_INVENTORY_DISABLED', '当前是工作模式，不启用冰箱库存；切换到居家模式后再操作。')
     }
+    if (['checkin_plan_set', 'checkin_confirm', 'checkin_skip', 'health_check'].includes(name) && this.profileStore.load().mode === 'work') {
+      throw new StewardError(name === 'health_check' ? 'MODE_HEALTH_UNAVAILABLE' : 'MODE_CHECKIN_DISABLED', '当前是工作模式，不启用食物打卡或健康膳食；请切回居家或混合模式。')
+    }
+    if (['work_usage_plan_set', 'work_usage_record', 'work_usage_review'].includes(name) && this.profileStore.load().mode === 'home') {
+      throw new StewardError('MODE_WORK_USAGE_DISABLED', '当前是居家模式，没有工作用量计划；请切到工作或混合模式。')
+    }
     if (PRICE_MEMORY_ACTIONS.has(name)) return this.#memory().dispatch(name, args)
     const handlers = {
       profile_get: this.profileGet,
@@ -198,6 +213,14 @@ export class HomeSteward {
       shopping_add: this.shoppingAdd,
       shopping_list: this.shoppingList,
       shopping_set_status: this.shoppingSetStatus,
+      checkin_plan_set: this.checkinPlanSet,
+      checkin_confirm: this.checkinConfirm,
+      checkin_skip: this.checkinSkip,
+      checkin_list: this.checkinList,
+      work_usage_plan_set: this.workUsagePlanSet,
+      work_usage_record: this.workUsageRecord,
+      work_usage_review: this.workUsageReview,
+      health_check: this.healthCheck,
     }
     const handler = handlers[name]
     if (!handler) throw new StewardError('UNKNOWN_ACTION', `未知动作：${action}`)
@@ -211,7 +234,7 @@ export class HomeSteward {
 
   profileUpdate(payload) {
     const allowed = {}
-    for (const key of ['mode', 'monthStartDay', 'rolePrompt', 'preferences']) if (payload[key] !== undefined) allowed[key] = payload[key]
+    for (const key of ['mode', 'monthStartDay', 'rolePrompt', 'preferences', 'checkinSettings', 'healthMealMode']) if (payload[key] !== undefined) allowed[key] = payload[key]
     const profile = this.profileStore.update(allowed)
     return this.#response('profile_update', `已保存小管家设置：${modeLabel(profile.mode)}模式，月起始日 ${profile.monthStartDay} 日`, { profile })
   }
@@ -226,6 +249,9 @@ export class HomeSteward {
     const budget = this.#budgetStatus(state, today.slice(0, 7))
     const stockEnabled = inventoryEnabled(profile.mode)
     const activeInventory = stockEnabled ? state.inventory.filter((item) => item.quantity > 0) : []
+    const workEnabled = workUsageEnabled(profile.mode)
+    const checkinData = this.#checkinData(state, today, stockEnabled)
+    const workReview = workEnabled ? this.#workReview(profile, state, today) : { available: false, reason: '当前为居家模式，未启用工作用量计划。', plan: null }
     const data = {
       today,
       generatedAt: date.toISOString(),
@@ -239,6 +265,13 @@ export class HomeSteward {
       personalRecipeCount: state.recipes.length,
       builtInRecipeCount: this.builtInRecipes.length,
       transactionCount: state.transactions.length,
+      checkins: checkinData,
+      workReview,
+      healthMeal: {
+        available: healthMealAvailable(profile.mode),
+        enabled: healthMealAvailable(profile.mode) && profile.healthMealMode === true,
+        groups: HEALTH_GROUPS,
+      },
     }
     return this.#response('dashboard', `${view.period.label}：${view.activeDays} 天有记录，共 ${view.totalActions} 条本地活动；${stockEnabled ? `冰箱 ${activeInventory.length} 项` : '工作模式不启用库存'}`, data)
   }
@@ -558,6 +591,17 @@ export class HomeSteward {
     const name = requireText(payload.name, '食材名称')
     const quantity = finiteNumber(payload.quantity, '消耗数量', { min: 0, exclusiveMin: true, max: 1_000_000 })
     const unit = payload.unit ? requireText(payload.unit, '单位', { max: 20 }) : null
+    const { consumedFrom, available } = this.#applyInventoryConsumption(state, { name, quantity, unit }, date)
+    this.#save(state, date)
+    const displayUnit = unit || consumedFrom[0]?.unit || ''
+    return this.#response(
+      'inventory_consume',
+      `已消耗 ${name} ${quantity}${displayUnit}（${consumedFrom.length} 个批次，优先用到期早的）`,
+      { consumedFrom, remainingQuantity: roundQuantity(available - quantity) },
+    )
+  }
+
+  #applyInventoryConsumption(state, { name, quantity, unit }, date) {
     const lots = state.inventory
       .filter(
         (item) =>
@@ -580,13 +624,7 @@ export class HomeSteward {
       remaining = roundQuantity(remaining - take)
       consumedFrom.push({ id: lot.id, name: lot.name, quantity: take, unit: lot.unit, expiresAt: lot.expiresAt })
     }
-    this.#save(state, date)
-    const displayUnit = unit || consumedFrom[0]?.unit || ''
-    return this.#response(
-      'inventory_consume',
-      `已消耗 ${name} ${quantity}${displayUnit}（${consumedFrom.length} 个批次，优先用到期早的）`,
-      { consumedFrom, remainingQuantity: roundQuantity(available - quantity) },
-    )
+    return { consumedFrom, available }
   }
 
   inventoryRemove(payload) {
@@ -988,6 +1026,219 @@ export class HomeSteward {
       'shopping_set_status',
       `已买到 ${item.name}${actualPriceCents === null ? '' : `，实付 ${formatYuan(actualPriceCents)}`}${extra}`,
       { item: this.#shoppingView(state, item, date), addedInventory },
+    )
+  }
+
+  #dayBefore(date) {
+    const d = new Date(`${date}T00:00:00Z`)
+    d.setUTCDate(d.getUTCDate() - 1)
+    return d.toISOString().slice(0, 10)
+  }
+
+  #checkinItems(raw, label) {
+    if (!Array.isArray(raw) || raw.length < 1 || raw.length > 50) throw new StewardError('INVALID_CHECKIN_ITEMS', `${label}需要 1–50 项食材`)
+    return raw.map((entry, index) => {
+      if (!entry || typeof entry !== 'object') throw new StewardError('INVALID_CHECKIN_ITEMS', `${label}第 ${index + 1} 项格式不正确`)
+      return {
+        name: requireText(entry.name, `${label}第 ${index + 1} 项食材名称`, { max: 80 }),
+        quantity: finiteNumber(entry.quantity, `${label}第 ${index + 1} 项数量`, { min: 0, exclusiveMin: true, max: 1_000_000 }),
+        unit: requireText(entry.unit, `${label}第 ${index + 1} 项单位`, { max: 20 }),
+      }
+    })
+  }
+
+  #checkinData(state, today, available) {
+    const settings = this.profileStore.load().checkinSettings
+    if (!available) return { available: false, settings, yesterday: null, pending: null, records: [] }
+    const yesterday = this.#dayBefore(today)
+    const records = state.checkins.filter((entry) => entry.date <= yesterday).sort((a, b) => b.date.localeCompare(a.date))
+    const current = records.find((entry) => entry.date === yesterday)
+    const pending = !current || current.status === 'planned'
+      ? { date: yesterday, status: 'pending', planned: current?.planned || [], recordId: current?.id || null }
+      : null
+    return { available: true, settings, yesterday, pending, records }
+  }
+
+  checkinList() {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const data = this.#checkinData(state, today, inventoryEnabled(this.profileStore.load().mode))
+    if (!data.available) return this.#response('checkin_list', '当前是工作模式，不启用食物消耗打卡。', data)
+    const statusText = data.pending ? `昨日 ${data.pending.date} 尚待确认` : `昨日 ${data.yesterday} 已处理`
+    return this.#response('checkin_list', `${statusText}；提醒${data.settings.enabled ? `已开启 ${data.settings.time}` : '已关闭'}`, data)
+  }
+
+  checkinPlanSet(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const target = requireDate(payload.date, '餐次日期')
+    const items = this.#checkinItems(payload.items ?? payload.planned, '计划食材')
+    const existing = state.checkins.find((entry) => entry.date === target)
+    if (existing?.status === 'confirmed') throw new StewardError('ALREADY_CONFIRMED', `${target} 已确认消耗，不再改写当时的计划。`)
+    const nowIso = date.toISOString()
+    const record = {
+      id: existing?.id || id('chk'),
+      date: target,
+      status: 'planned',
+      planned: items,
+      consumed: [],
+      note: optionalText(payload.note, '备注', { max: 300 }),
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso,
+    }
+    if (existing) Object.assign(existing, record)
+    else state.checkins.push(record)
+    this.#save(state, date)
+    return this.#response('checkin_plan_set', `已记录 ${target} 的计划食材 ${items.length} 项；尚不扣库存，等实际消耗确认。`, { record })
+  }
+
+  checkinConfirm(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const target = requireDate(payload.date, '餐次日期')
+    if (target > today) throw new StewardError('INVALID_CHECKIN_DATE', '不能确认未来日期的实际消耗')
+    const existing = state.checkins.find((entry) => entry.date === target)
+    if (existing?.status === 'confirmed') throw new StewardError('ALREADY_CONFIRMED', `${target} 的消耗已经确认过，不会重复扣库存。`)
+    const items = this.#checkinItems(payload.consumed ?? payload.items ?? existing?.planned, '实际消耗')
+    const draft = structuredClone(state)
+    const deductions = []
+    for (const item of items) {
+      const consumed = this.#applyInventoryConsumption(draft, item, date)
+      deductions.push({ name: item.name, quantity: item.quantity, unit: item.unit, consumedFrom: consumed.consumedFrom })
+    }
+    const nowIso = date.toISOString()
+    const record = {
+      id: existing?.id || id('chk'),
+      date: target,
+      status: 'confirmed',
+      planned: existing?.planned || [],
+      consumed: items,
+      deductions,
+      note: optionalText(payload.note, '备注', { max: 300 }),
+      source: 'user-confirmed',
+      confirmedAt: nowIso,
+      updatedAt: nowIso,
+    }
+    const index = draft.checkins.findIndex((entry) => entry.date === target)
+    if (index >= 0) draft.checkins[index] = { ...draft.checkins[index], ...record }
+    else draft.checkins.push(record)
+    this.#save(draft, date)
+    const names = items.map((item) => `${item.name} ${item.quantity}${item.unit}`).join('、')
+    return this.#response('checkin_confirm', `已确认 ${target} 实际消耗并扣减库存：${names}（同一天重复确认不会再扣）。`, { record: draft.checkins.find((entry) => entry.date === target), yesterday: target === this.#dayBefore(today) })
+  }
+
+  checkinSkip(payload) {
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const target = requireDate(payload.date, '餐次日期')
+    const existing = state.checkins.find((entry) => entry.date === target)
+    if (existing?.status === 'confirmed') throw new StewardError('ALREADY_CONFIRMED', `${target} 已确认，不能再改成跳过。`)
+    const nowIso = date.toISOString()
+    const record = {
+      id: existing?.id || id('chk'),
+      date: target,
+      status: 'skipped',
+      planned: existing?.planned || [],
+      consumed: [],
+      reason: optionalText(payload.reason, '原因', { max: 300 }),
+      skippedAt: nowIso,
+      updatedAt: nowIso,
+    }
+    if (existing) Object.assign(existing, record)
+    else state.checkins.push(record)
+    this.#save(state, date)
+    return this.#response('checkin_skip', `已跳过 ${target} 的消耗确认，不扣库存${record.reason ? `；备注：${record.reason}` : ''}。`, { record })
+  }
+
+  #usageRecords(state) {
+    const snapshot = loadUsageSnapshot(this.usageFile)
+    const known = new Set(state.workUsage.map((entry) => entry.externalId).filter(Boolean))
+    const external = snapshot.records
+      .filter((entry) => entry && typeof entry === 'object' && (!entry.externalId || !known.has(entry.externalId)))
+      .map((entry, index) => ({ ...entry, id: entry.id || `snap_${index + 1}`, source: 'local-snapshot', externalId: entry.externalId || null }))
+    return { records: [...state.workUsage, ...external], snapshot }
+  }
+
+  #workReview(profile, state, today) {
+    const { records, snapshot } = this.#usageRecords(state)
+    const result = reviewWorkUsage(profile.workUsagePlan, records, { today, monthStartDay: profile.monthStartDay })
+    if (result.available && snapshot.records.length) result.coverage = 'local-snapshot'
+    if (!result.available && this.usageFile && snapshot.reason && profile.workUsagePlan) result.reason = `${result.reason} ${snapshot.reason}`
+    return result
+  }
+
+  workUsagePlanSet(payload) {
+    const profile = this.profileStore.load()
+    const date = this.#nowDate()
+    const today = this.#today(this.store.load(), date)
+    const nowIso = date.toISOString()
+    const history = [...profile.workUsagePlanHistory]
+    if (payload.pause === true) {
+      if (!profile.workUsagePlan) throw new StewardError('NO_USAGE_PLAN', '当前没有可暂停的工作用量计划。')
+      history.push({ ...profile.workUsagePlan, archivedAt: nowIso, archiveReason: 'paused' })
+      const updated = this.profileStore.update({ workUsagePlan: null, workUsagePlanHistory: history.slice(-50) })
+      return this.#response('work_usage_plan_set', '已暂停当前工作用量计划；历史计划保留，旧额度不会套到以后。', { profile: updated, workReview: { available: false, reason: '当前没有启用中的工作用量计划。', plan: null } })
+    }
+    const normalized = normalizeWorkUsagePlan(payload.plan && typeof payload.plan === 'object' ? payload.plan : payload)
+    if (profile.workUsagePlan) history.push({ ...profile.workUsagePlan, archivedAt: nowIso, archiveReason: 'switched' })
+    const plan = { ...normalized, id: id('usage'), createdAt: nowIso, updatedAt: nowIso }
+    const updated = this.profileStore.update({ workUsagePlan: plan, workUsagePlanHistory: history.slice(-50) })
+    const review = this.#workReview(updated, this.store.load(), today)
+    return this.#response('work_usage_plan_set', `已保存工作用量计划：${WORK_PLAN_LABELS[plan.type]}；${review.available ? review.summary : '等待可信用量记录，暂不显示虚构进度'}`, { profile: updated, workReview: review })
+  }
+
+  workUsageRecord(payload) {
+    const profile = this.profileStore.load()
+    const state = this.store.load()
+    const date = this.#nowDate()
+    const today = this.#today(state, date)
+    const target = payload.date === undefined ? today : requireDate(payload.date, '用量日期')
+    if (target > today) throw new StewardError('INVALID_USAGE_DATE', '不能记录未来日期的用量')
+    const unit = String(payload.unit || (profile.workUsagePlan?.unit ?? 'yuan'))
+    if (!['yuan', 'tokens'].includes(unit)) throw new StewardError('INVALID_USAGE_UNIT', '用量单位只能是 yuan（人民币元）或 tokens')
+    const rawValue = unit === 'tokens' ? (payload.tokens ?? payload.amount) : (payload.yuan ?? payload.amount)
+    const value = finiteNumber(rawValue, unit === 'tokens' ? 'token 用量' : '金额用量', { min: 0, exclusiveMin: true, max: unit === 'tokens' ? 1e12 : 1e7 })
+    if (unit === 'tokens' && !Number.isInteger(value)) throw new StewardError('INVALID_USAGE_TOKENS', 'token 用量必须是整数')
+    const source = payload.source === 'local-snapshot' ? 'local-snapshot' : 'manual'
+    const externalId = optionalText(payload.externalId, '外部记录编号', { max: 120 }) || null
+    if (source === 'local-snapshot' && !externalId) throw new StewardError('MISSING_EXTERNAL_ID', '导入本地快照时需要 externalId，避免重复记录')
+    const existing = externalId ? state.workUsage.find((entry) => entry.externalId === externalId) : null
+    const record = {
+      id: existing?.id || id('usage'),
+      date: target,
+      [unit]: value,
+      unit,
+      source,
+      externalId,
+      note: optionalText(payload.note, '备注', { max: 300 }),
+      createdAt: existing?.createdAt || date.toISOString(),
+      updatedAt: date.toISOString(),
+    }
+    if (existing) Object.assign(existing, record)
+    else state.workUsage.push(record)
+    this.#save(state, date)
+    const review = this.#workReview(profile, state, today)
+    return this.#response('work_usage_record', `已记录 ${target} 的工作用量 ${unit === 'tokens' ? `${value} tokens` : `¥${value.toFixed(2)}`}（${source === 'manual' ? '手动' : '本地快照'}）；本账与伙食费分账。${review.available ? review.summary : ''}`, { record, workReview: review })
+  }
+
+  workUsageReview() {
+    const state = this.store.load()
+    const profile = this.profileStore.load()
+    const today = this.#today(state, this.#nowDate())
+    const review = this.#workReview(profile, state, today)
+    return this.#response('work_usage_review', review.available ? review.summary : review.reason, { review, plan: profile.workUsagePlan, planHistory: profile.workUsagePlanHistory })
+  }
+
+  healthCheck(payload) {
+    const profile = this.profileStore.load()
+    const result = evaluateHealth({ days: payload.days })
+    const required = profile.healthMealMode === true
+    return this.#response(
+      'health_check',
+      `${required ? '健康膳食模式已开启' : '健康膳食模式未开启，本次仅预览'}：${result.message}`,
+      { required, ...result },
     )
   }
 }

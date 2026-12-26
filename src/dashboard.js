@@ -72,6 +72,19 @@ export function buildDashboard({ state, profile, today, periodOffset = 0 }) {
   }
   for (const price of state.priceSnapshots) add(events, price.capturedAt, tz, 'price_add', `记录参考价：${price.itemName}`, { refId: price.id })
   if (profile.updatedAt && profile.updatedAt !== profile.createdAt) add(events, profile.updatedAt, tz, 'profile_update', '更新小管家设置', {})
+  for (const entry of state.checkins || []) {
+    if (entry.status === 'confirmed') {
+      add(events, entry.confirmedAt || entry.updatedAt, tz, 'checkin_confirmed', `确认 ${entry.date} 消耗：${(entry.consumed || []).map((item) => `${item.name} ${item.quantity}${item.unit || ''}`).join('、') || '无扣减'}`, { refId: entry.id })
+    } else if (entry.status === 'skipped') {
+      add(events, entry.skippedAt || entry.updatedAt, tz, 'checkin_skipped', `跳过 ${entry.date} 消耗打卡${entry.reason ? `：${entry.reason.slice(0, 40)}` : ''}`, { refId: entry.id })
+    } else if (entry.status === 'planned') {
+      add(events, entry.createdAt, tz, 'checkin_planned', `记录 ${entry.date} 计划食材：${(entry.planned || []).map((item) => item.name).join('、')}`, { refId: entry.id })
+    }
+  }
+  for (const record of state.workUsage || []) {
+    const value = record.yuan !== undefined ? `¥${Number(record.yuan).toFixed(2)}` : `${Math.round(Number(record.tokens || 0))} tokens`
+    add(events, record.createdAt, tz, 'work_usage', `记录工作用量：${value}${record.source === 'manual' ? '（手动）' : ''}`, { refId: record.id })
+  }
 
   const byDate = new Map()
   for (const e of events) {

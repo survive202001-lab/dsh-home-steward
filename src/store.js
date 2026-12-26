@@ -27,6 +27,8 @@ export function emptyState(nowIso = new Date().toISOString()) {
     priceSnapshots: [],
     recipes: [],
     shoppingList: [],
+    checkins: [],
+    workUsage: [],
   }
 }
 
@@ -48,7 +50,7 @@ function normalizeState(raw) {
       ...(raw.settings?.referenceMaxAgeHours || {}),
     },
   }
-  for (const key of ['inventory', 'priceSnapshots', 'recipes', 'shoppingList', 'transactions']) {
+  for (const key of ['inventory', 'priceSnapshots', 'recipes', 'shoppingList', 'transactions', 'checkins', 'workUsage']) {
     if (!Array.isArray(state[key])) throw new StewardError('DATA_CORRUPT', `字段 ${key} 必须是数组`)
   }
   if (!state.budgets || typeof state.budgets !== 'object' || Array.isArray(state.budgets)) {
