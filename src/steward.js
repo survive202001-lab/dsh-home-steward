@@ -5,6 +5,7 @@ import { PriceMemory, defaultPriceDbFile } from './price-memory.js'
 import { defaultPreferencesFile } from './preferences.js'
 import { ProfileStore, inventoryEnabled, modeLabel } from './profile.js'
 import { buildDashboard } from './dashboard.js'
+import { loadHowToCookRecipes } from './howtocook.js'
 import {
   assertNoPrivateFields,
   assertPlainObject,
@@ -45,6 +46,69 @@ function roundQuantity(value) {
   return Math.round(value * 1000) / 1000
 }
 
+// 菜谱用的是通用食材名，库存常带品种/工艺前缀（如“原切冷冻去皮鸡胸肉”）。
+// 只允许通用名作为库存名的完整后缀，或后接括号说明，避免把“番茄酱”当成“番茄”。
+const INGREDIENT_ALIASES = new Map([
+  ['西红柿', '番茄'],
+  ['洋芋', '土豆'],
+  ['马铃薯', '土豆'],
+  ['包菜', '圆白菜'],
+  ['卷心菜', '圆白菜'],
+  ['甘蓝', '圆白菜'],
+  ['地瓜', '红薯'],
+  ['番薯', '红薯'],
+  ['大蒜', '蒜'],
+  ['蒜头', '蒜'],
+  ['小葱', '葱'],
+  ['香葱', '葱'],
+])
+
+function ingredientNameMatches(stockName, ingredientName) {
+  const canonical = (name) => {
+    const normalized = norm(name)
+    return INGREDIENT_ALIASES.get(normalized) || normalized
+  }
+  const stock = canonical(stockName)
+  const ingredient = canonical(ingredientName)
+  if (!stock || !ingredient) return false
+  if (stock === ingredient) return true
+  if (ingredient.length >= 2 && stock.endsWith(ingredient)) return true
+  if (stock.startsWith(ingredient)) {
+    const rest = stock.slice(ingredient.length)
+    return /^[（(【\[]/.test(rest)
+  }
+  return false
+}
+
+const UNIT_DIMENSIONS = new Map([
+  ['g', ['mass', 1]],
+  ['克', ['mass', 1]],
+  ['kg', ['mass', 1000]],
+  ['千克', ['mass', 1000]],
+  ['公斤', ['mass', 1000]],
+  ['斤', ['mass', 500]],
+  ['两', ['mass', 50]],
+  ['ml', ['volume', 1]],
+  ['毫升', ['volume', 1]],
+  ['l', ['volume', 1000]],
+  ['升', ['volume', 1000]],
+  ['个', ['count', 1]],
+  ['枚', ['count', 1]],
+  ['只', ['count', 1]],
+])
+
+function unitInfo(unit) {
+  return UNIT_DIMENSIONS.get(norm(unit).replace(/\s+/g, '')) || null
+}
+
+function convertQuantity(quantity, fromUnit, toUnit) {
+  if (norm(fromUnit) === norm(toUnit)) return quantity
+  const from = unitInfo(fromUnit)
+  const to = unitInfo(toUnit)
+  if (!from || !to || from[0] !== to[0]) return null
+  return roundQuantity((quantity * from[1]) / to[1])
+}
+
 function compareNullableDate(a, b) {
   if (a === b) return 0
   if (a === null) return 1
@@ -53,13 +117,14 @@ function compareNullableDate(a, b) {
 }
 
 export class HomeSteward {
-  constructor({ dataFile, store, now, priceDbFile, preferencesFile, priceMemory, profileFile, profileStore } = {}) {
+  constructor({ dataFile, store, now, priceDbFile, preferencesFile, priceMemory, profileFile, profileStore, builtInRecipes = [] } = {}) {
     this.store = store || new JsonStore(dataFile)
     this.now = now || (() => new Date())
     this.priceDbFile = priceDbFile
     this.preferencesFile = preferencesFile
     this.priceMemory = priceMemory
     this.profileStore = profileStore || new ProfileStore({ file: profileFile, now: this.now })
+    this.builtInRecipes = Array.isArray(builtInRecipes) ? builtInRecipes : []
   }
 
   #nowDate() {
@@ -80,6 +145,10 @@ export class HomeSteward {
 
   #response(action, summary, data) {
     return { ok: true, action, summary, data, notice: NOTICE }
+  }
+
+  #allRecipes(state) {
+    return [...state.recipes, ...this.builtInRecipes]
   }
 
   #memory() {
@@ -123,6 +192,7 @@ export class HomeSteward {
       price_backfill: this.priceBackfill,
       recipe_add: this.recipeAdd,
       recipe_list: this.recipeList,
+      recipe_search: this.recipeSearch,
       recipe_remove: this.recipeRemove,
       recipe_suggest: this.recipeSuggest,
       shopping_add: this.shoppingAdd,
@@ -165,7 +235,9 @@ export class HomeSteward {
       inventory: activeInventory,
       alerts: stockEnabled ? { expired: reminders.expired, expiring: reminders.expiring, lowStock: reminders.lowStock } : { expired: [], expiring: [], lowStock: [] },
       shoppingOpen: state.shoppingList.filter((item) => item.status === 'open'),
-      recipeCount: state.recipes.length,
+      recipeCount: this.#allRecipes(state).length,
+      personalRecipeCount: state.recipes.length,
+      builtInRecipeCount: this.builtInRecipes.length,
       transactionCount: state.transactions.length,
     }
     return this.#response('dashboard', `${view.period.label}：${view.activeDays} 天有记录，共 ${view.totalActions} 条本地活动；${stockEnabled ? `冰箱 ${activeInventory.length} 项` : '工作模式不启用库存'}`, data)
@@ -306,18 +378,35 @@ export class HomeSteward {
     const activeInventory = state.inventory.filter(
       (item) => item.quantity > 0 && (!item.expiresAt || item.expiresAt >= today),
     )
-    const results = state.recipes
+    const results = this.#allRecipes(state)
+      .filter((recipe) => recipe.recommendable !== false && Array.isArray(recipe.ingredients) && recipe.ingredients.length > 0)
       .map((recipe) => {
         const missing = []
         const optionalMissing = []
         const usesExpiring = []
         let matchedRequired = 0
         for (const ingredient of recipe.ingredients) {
-          const lots = activeInventory.filter(
-            (item) => norm(item.name) === norm(ingredient.name) && norm(item.unit) === norm(ingredient.unit),
-          )
-          const available = roundQuantity(lots.reduce((total, item) => total + item.quantity, 0))
-          const enough = available + 1e-9 >= ingredient.quantity
+          const looseAmount = ['适量', '少许', '少量', '若干'].includes(ingredient.unit) || ['qualitative', 'unparsed'].includes(ingredient.amountKind)
+          let lots
+          let available
+          let enough
+          if (looseAmount) {
+            // Built-in recipes sometimes say "适量/1小把"; any positive matching stock is enough,
+            // and the exact raw text remains visible in the recipe rather than being invented.
+            lots = activeInventory.filter((item) => item.quantity > 0 && ingredientNameMatches(item.name, ingredient.name))
+            enough = lots.length > 0
+            available = enough ? 1 : 0
+          } else {
+            lots = activeInventory.filter(
+              (item) =>
+                ingredientNameMatches(item.name, ingredient.name) &&
+                convertQuantity(1, item.unit, ingredient.unit) !== null,
+            )
+            available = roundQuantity(
+              lots.reduce((total, item) => total + convertQuantity(item.quantity, item.unit, ingredient.unit), 0),
+            )
+            enough = available + 1e-9 >= ingredient.quantity
+          }
           if (enough) {
             if (!ingredient.optional) matchedRequired += 1
             if (lots.some((item) => item.expiresAt && daysBetween(today, item.expiresAt) <= state.settings.expiryWarnDays)) {
@@ -643,7 +732,7 @@ export class HomeSteward {
     const state = this.store.load()
     const date = this.#nowDate()
     const title = requireText(payload.title, '菜名', { max: 80 })
-    if (state.recipes.some((item) => norm(item.title) === norm(title))) {
+    if (this.#allRecipes(state).some((item) => norm(item.title) === norm(title))) {
       throw new StewardError('DUPLICATE_RECIPE', `菜谱《${title}》已存在；如需重录可先 recipe_remove`)
     }
     if (!Array.isArray(payload.ingredients) || payload.ingredients.length === 0) {
@@ -680,20 +769,67 @@ export class HomeSteward {
     return this.#response('recipe_add', `已保存菜谱《${title}》（来源：${source}，${ingredients.length} 项食材）`, { recipe })
   }
 
-  recipeList() {
+  recipeList(payload = {}, actionName = 'recipe_list') {
     const state = this.store.load()
-    return this.#response(
-      'recipe_list',
-      state.recipes.length ? `共 ${state.recipes.length} 道菜谱：${state.recipes.map((item) => item.title).join('、')}` : '还没有菜谱',
-      { recipes: state.recipes },
-    )
+    const all = this.#allRecipes(state)
+    const personalCount = state.recipes.length
+    const builtInCount = this.builtInRecipes.length
+    const source = payload.source === undefined ? 'all' : String(payload.source)
+    if (!['all', 'personal', 'builtin'].includes(source)) {
+      throw new StewardError('INVALID_SOURCE', 'source 只能是 all、personal 或 builtin')
+    }
+    const query = optionalText(payload.query, '搜索词', { max: 100 })
+    const category = optionalText(payload.category, '菜谱分类', { max: 40 })
+    const needle = query ? norm(query) : ''
+    const filtered = all.filter((recipe) => {
+      if (source === 'personal' && recipe.builtIn) return false
+      if (source === 'builtin' && !recipe.builtIn) return false
+      if (category && norm(recipe.category || '') !== norm(category)) return false
+      if (!needle) return true
+      const haystack = [recipe.title, recipe.source, recipe.category || '', recipe.intro || '', ...(recipe.ingredients || []).map((item) => item.name)]
+      return haystack.some((value) => norm(value).includes(needle))
+    })
+    const offset = payload.offset === undefined ? 0 : Math.floor(finiteNumber(payload.offset, 'offset', { min: 0, max: 1_000_000 }))
+    const limit = payload.limit === undefined ? filtered.length : Math.floor(finiteNumber(payload.limit, 'limit', { min: 1, max: 1000 }))
+    const visible = filtered.slice(offset, offset + limit)
+    const titlePreview = visible
+      .slice(0, 20)
+      .map((item) => item.title)
+      .join('、')
+    let summary
+    if (!all.length) summary = '还没有菜谱'
+    else if (filtered.length === 0) summary = query || category || source !== 'all' ? '没有符合筛选条件的菜谱' : '还没有菜谱'
+    else if (query || category || source !== 'all' || payload.limit !== undefined || payload.offset !== undefined) {
+      summary = `找到 ${filtered.length} 道菜谱，显示 ${visible.length} 道${titlePreview ? `：${titlePreview}${visible.length > 20 ? ' 等' : ''}` : ''}`
+    } else {
+      const personalPreview = state.recipes.length ? `；个人菜谱：${state.recipes.map((item) => item.title).join('、')}` : ''
+      summary = `共 ${all.length} 道菜谱（个人 ${personalCount} 道，内置 HowToCook ${builtInCount} 道）${personalPreview}`
+    }
+    return this.#response(actionName, summary, {
+      recipes: visible,
+      total: filtered.length,
+      offset,
+      limit,
+      personalCount,
+      builtInCount,
+      categories: [...new Set(all.map((item) => item.category).filter(Boolean))],
+    })
+  }
+
+  recipeSearch(payload = {}) {
+    return this.recipeList(payload, 'recipe_search')
   }
 
   recipeRemove(payload) {
     const state = this.store.load()
     const date = this.#nowDate()
     const index = state.recipes.findIndex((item) => item.id === payload.id)
-    if (index < 0) throw new StewardError('NOT_FOUND', `找不到菜谱：${payload.id}`)
+    if (index < 0) {
+      if (this.builtInRecipes.some((item) => item.id === payload.id)) {
+        throw new StewardError('BUILT_IN_RECIPE', 'HowToCook 内置菜谱随插件发布，不能从个人菜谱中删除；如需隐藏可在筛选时排除内置来源')
+      }
+      throw new StewardError('NOT_FOUND', `找不到菜谱：${payload.id}`)
+    }
     const [removed] = state.recipes.splice(index, 1)
     this.#save(state, date)
     return this.#response('recipe_remove', `已删除菜谱《${removed.title}》`, { removed })
@@ -708,7 +844,7 @@ export class HomeSteward {
       payload.maxMissing === undefined ? Infinity : finiteNumber(payload.maxMissing, 'maxMissing', { min: 0, max: 99 })
     const recipes = this.#recommend(state, today, date, { limit: Math.floor(limit), maxMissing })
     let summary
-    if (!state.recipes.length) summary = '还没有菜谱，请先添加菜谱'
+    if (!this.#allRecipes(state).length) summary = '还没有菜谱，请先添加菜谱'
     else if (!recipes.length) summary = `没有缺少不超过 ${maxMissing} 样食材的菜谱`
     else {
       summary = recipes
@@ -721,7 +857,9 @@ export class HomeSteward {
     return this.#response('recipe_suggest', summary, {
       today,
       recipes,
-      note: '仅按本地未过期库存与已录入菜谱匹配，不代表叮咚/京东有货。',
+      personalCount: state.recipes.length,
+      builtInCount: this.builtInRecipes.length,
+      note: '仅按本地未过期库存与已录入/内置菜谱匹配，不代表叮咚/京东有货；内置文字菜谱来自 HowToCook（Unlicense）。',
     })
   }
 
@@ -855,5 +993,6 @@ export class HomeSteward {
 }
 
 export function createSteward(options) {
-  return new HomeSteward(options)
+  const builtInRecipes = options?.builtInRecipes ?? loadHowToCookRecipes().recipes
+  return new HomeSteward({ ...options, builtInRecipes })
 }

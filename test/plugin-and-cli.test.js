@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import * as plugin from '../lib/index.js'
 import { HomeSteward } from '../src/steward.js'
+import { loadHowToCookRecipes } from '../src/howtocook.js'
 import { runCli } from '../src/cli.js'
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -18,19 +19,24 @@ test('DSH 工具入口注册、调用与中止信号', async (t) => {
   let registered = null
   const ctx = { tools: { register(definition) { registered = definition } } }
   plugin.apply(ctx, {
-    createSteward: () => new HomeSteward({ dataFile: path.join(dir, 'state.json'), now: () => new Date('2026-12-23T10:00:00+08:00') }),
+    createSteward: () => new HomeSteward({ dataFile: path.join(dir, 'state.json'), now: () => new Date('2026-12-23T10:00:00+08:00'), builtInRecipes: loadHowToCookRecipes().recipes }),
   })
   assert.equal(registered.name, 'bluefish_home_steward_query')
   assert.equal(typeof registered.execute, 'function')
   assert.equal(registered.parameters.action.required, true)
   assert.ok(registered.parameters.action.enum.includes('overview'))
   assert.ok(registered.parameters.action.enum.includes('recipe_suggest'))
+  assert.ok(registered.parameters.action.enum.includes('recipe_search'))
   const budget = await registered.execute({ action: 'budget_set', payload: { totalYuan: 80 } }, { signal: { aborted: false } })
   assert.equal(budget.ok, true)
   assert.equal(budget.data.budget.totalCents, 8000)
   const overview = await registered.execute({ action: 'overview' }, { signal: { aborted: false } })
   assert.equal(overview.ok, true)
   assert.match(overview.summary, /本月预算 ¥80\.00/)
+  const recipes = await registered.execute({ action: 'recipe_search', payload: { query: '土豆', source: 'builtin', limit: 3 } }, { signal: { aborted: false } })
+  assert.equal(recipes.ok, true)
+  assert.ok(Array.isArray(recipes.data.recipes) && recipes.data.recipes.length >= 1)
+  assert.ok(recipes.data.recipes.every((item) => item.source === 'HowToCook'))
   await assert.rejects(() => registered.execute({ action: 'overview' }, { signal: { aborted: true } }), /已取消/)
   await assert.rejects(() => registered.execute({ action: 'drop_database' }, { signal: { aborted: false } }), /未知动作/)
 })

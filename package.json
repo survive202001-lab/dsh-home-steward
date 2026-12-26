@@ -1,7 +1,7 @@
 {
   "name": "@bluefish/dsh-home-steward",
-  "version": "0.2.0",
-  "description": "鲸鱼小管家：居家/工作/混合三模式、每日活动热力图、离线预算、冰箱库存、SQLite 价格记忆、菜谱、采购清单与提醒的原生 DSH 插件。安装或更新后请完全重启 DSH 生效。",
+  "version": "0.3.0",
+  "description": "鲸鱼小管家：居家/工作/混合三模式、每日活动热力图、离线预算、冰箱库存、SQLite 价格记忆、HowToCook 373 道内置菜谱、采购清单与提醒的原生 DSH 插件。安装或更新后请完全重启 DSH 生效。",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
@@ -16,15 +16,17 @@
     "src",
     "bin",
     "scripts/price-memory-demo.js",
+    "data/howtocook-recipes.json",
     "skills",
     "docs",
+    "THIRD_PARTY_NOTICES.md",
     "cordis.patch.yml"
   ],
   "bin": {
     "home-steward": "./bin/steward.js"
   },
   "scripts": {
-    "test": "node --test --test-isolation=none test/core.test.js test/privacy-and-offline.test.js test/plugin-and-cli.test.js test/price-memory.test.js test/ui-profile-dashboard.test.js",
+    "test": "node --test --test-isolation=none test/core.test.js test/privacy-and-offline.test.js test/plugin-and-cli.test.js test/price-memory.test.js test/ui-profile-dashboard.test.js test/howtocook.test.js",
     "demo:price-memory": "node scripts/price-memory-demo.js"
   },
   "dsh": {
@@ -37,7 +39,8 @@
     }
   },
   "engines": {
-    "node": ">=22.5"
+    "node": ">=22.5",
+    "dsh": ">=0.3.0-rc.5 <0.4.0"
   },
   "keywords": [
     "deepseek-harness",
@@ -48,6 +51,8 @@
     "meal-plan",
     "inventory",
     "heatmap",
+    "recipe",
+    "howtocook",
     "offline",
     "sqlite"
   ]

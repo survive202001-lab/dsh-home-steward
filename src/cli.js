@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import { parseArgs } from 'node:util'
-import { HomeSteward } from './steward.js'
+import { createSteward } from './steward.js'
 import { StewardError } from './money.js'
 
 export const HELP = `鲸鱼小管家（本地离线）
@@ -24,6 +24,7 @@ export const HELP = `鲸鱼小管家（本地离线）
   price_backfill                   回填实付：{"id":"price_xxx","actualPriceYuan":6.8}
   recipe_add                       加菜谱：{"title":"番茄炒蛋","ingredients":[{"name":"番茄","quantity":2,"unit":"个"},{"name":"鸡蛋","quantity":3,"unit":"个"}],"steps":["..."],"source":"家常菜谱"}
   recipe_list                      查看菜谱
+  recipe_search                    搜菜谱：{"query":"土豆","category":"素菜","source":"builtin","limit":10}
   recipe_remove                    删菜谱：{"id":"recipe_xxx"}
   recipe_suggest                   按库存推荐：{"limit":3,"maxMissing":2}
   shopping_add                     加待买：{"name":"番茄","quantity":2,"unit":"个","slot":"morning"}
@@ -85,7 +86,7 @@ export function runCli(argv, io = { stdout: process.stdout, stderr: process.stde
     }
     const now = values.now ? new Date(values.now) : undefined
     if (now && Number.isNaN(now.getTime())) throw new StewardError('INVALID_TIME', '--now 不是有效时间')
-    const steward = new HomeSteward({
+    const steward = createSteward({
       dataFile: values.data,
       priceDbFile: values['price-db'],
       preferencesFile: values.preferences,

@@ -60,7 +60,9 @@ metadata:
 - 先读 `schedule_list`，避免重复；一次性提醒用 `schedule_create`，`target=this_session`，`rrule` 的 `DTSTART` 带 `TZID=Asia/Taipei`，`COUNT=1`。标题用“动作＋对象”，提示文案写清当天批次、优先项、预算/替代规则；不自动付款。
 - 每晚/每周复盘只读检查：预算余量、未到货订单、易坏库存、下一采购日是否需要调整。周期性任务仅由既有授权或用户要求创建。
 
-### 4. 价格记忆、购买历史和证据
+### 4. 菜谱与价格记忆、购买历史和证据
+
+- 菜谱库分两层：**HowToCook 373 道内置只读文字菜谱**（`recipe_search` / `recipe_list source=builtin`，可搜标题、分类、简介、用料名）和**个人菜谱**（`source=personal`，可 `recipe_add`/`recipe_remove`）。`recipe_list` 默认合并返回，`recipe_suggest` 同时考虑两者。内置菜谱不可删除；个人菜谱和内置同名时会被查重。不要编造菜谱步骤，内置用料原文在 `amountRaw`，无法归一的模糊用量不要换成精确克数。
 
 - **四个概念分开**：`price_memory_*` 是带来源和 TTL 的参考观测；`expense_add` 是实际花销；`purchase_history` 是已经人工复核的历史订单；`inventory_*` 是现在家里有什么。
 - 叮咚价格查询必须带 `addressTag` 与 `morning/night`；不混住址、不混时段。`cached` 只表示本地有效缓存，不代表实时有货。

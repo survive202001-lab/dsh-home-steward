@@ -213,6 +213,40 @@ test('菜谱推荐只按本地未过期库存匹配并列缺料', (t) => {
   assert.equal(later.optionalMissing.length, 1)
 })
 
+test('菜谱推荐能匹配带前缀的库存名并换算 g/kg，且不把番茄酱当成番茄', (t) => {
+  const h = setup()
+  t.after(h.cleanup)
+  h.steward.dispatch('inventory_add', {
+    name: '原切冷冻去皮鸡胸肉',
+    quantity: 1,
+    unit: 'kg',
+    expiresAt: '2026-12-30',
+  })
+  h.steward.dispatch('inventory_add', { name: '食用油（喷壶）', quantity: 250, unit: 'mL' })
+  h.steward.dispatch('inventory_add', { name: '番茄酱', quantity: 100, unit: 'g', expiresAt: '2026-12-30' })
+  h.steward.dispatch('recipe_add', {
+    title: '鸡胸肉测试菜',
+    ingredients: [
+      { name: '鸡胸肉', quantity: 200, unit: 'g' },
+      { name: '食用油', quantity: 5, unit: 'mL' },
+    ],
+    source: '测试菜谱',
+  })
+  h.steward.dispatch('recipe_add', {
+    title: '番茄测试菜',
+    ingredients: [{ name: '番茄', quantity: 100, unit: 'g' }],
+    source: '测试菜谱',
+  })
+  const suggestions = h.steward.dispatch('recipe_suggest', { limit: 5 }).data.recipes
+  const chicken = suggestions.find((item) => item.title === '鸡胸肉测试菜')
+  assert.equal(chicken.canCook, true)
+  assert.equal(chicken.missingCount, 0)
+  const tomato = suggestions.find((item) => item.title === '番茄测试菜')
+  assert.equal(tomato.canCook, false)
+  assert.equal(tomato.missing[0].name, '番茄')
+  assert.equal(tomato.missing[0].availableQuantity, 0)
+})
+
 test('采购清单按时段分组、合并待买、买完可回填库存', (t) => {
   const h = setup()
   t.after(h.cleanup)

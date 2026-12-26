@@ -9,11 +9,13 @@
 | `src/steward.js` | 预算、支出/退款、库存、菜谱、采购清单、参考价等业务动作 |
 | `src/profile.js` | 居家/工作/混合模式、每月起始日与可选口吻的本地持久化（带备份） |
 | `src/dashboard.js` | 把本地账本、库存、采购、任务与日期记录聚合成热力图/概览 payload |
+| `src/howtocook.js` | 加载并缓存随包分发的只读 HowToCook 静态文字菜谱，供检索、浏览与库存匹配 |
 | `src/price-memory.js` | SQLite 价格观测与别名、TTL、条件价、来源复核规则 |
 | `src/preferences.js` | 购买偏好的只读加载、草稿/确认状态与字段校验 |
 | `src/money.js`、`src/validate.js` | 金额解析（分）、错误类型与输入校验 |
 | `src/cli.js`、`bin/steward.js` | 命令行工具与帮助文档 |
 | `client.js` | 原生 React 嵌入式页面；不放 iframe、不直接访问外网 |
+| `scripts/import-howtocook.mjs` | 开发时从显式指定的 `dsh-cookbook@1.0.2` `data/recipes.json` 重建公开静态菜谱快照；不在运行时下载 |
 
 ## 数据与状态
 
@@ -21,6 +23,7 @@
 2. **价格 SQLite** 与账本分离，保留追加历史；查询只返回有效本地缓存或明确的缺口状态。
 3. **Profile** 与账本分开，切换模式不会清空库存或账本。
 4. **活动热力图** 是从上述本地记录派生的只读视图：每个本地日期列出发生过的库存变动、支出/采购/计划等事件。它不是遥测，也不由模型生成。
+5. **HowToCook 内置菜谱** 是公开的只读静态数据（`data/howtocook-recipes.json`，文字版，Unlicense）；个人菜谱仍存在账本 JSON 中，两者只读合并返回，不互相覆盖。内置菜谱来源见 `THIRD_PARTY_NOTICES.md`。
 
 ## 模式约束
 
@@ -38,12 +41,15 @@
 3. 切换一次模式并刷新验证持久化；
 4. 若有问题，按 `data/backups/` 中自动备份恢复 profile/账本。
 
+版本支持口径：`package.json` 声明 DSH `>=0.3.0-rc.5 <0.4.0`、Node.js `>=22.5`（原生依赖内置 `node:sqlite` 与 ESM）。当前在 DSH 0.3.0-rc.5 Windows 桌面端做过真机界面验证；Linux/macOS 与其他 DSH 版本未实测。安装/更新后必须完全重启 DSH；刷新或仅重启页面不保证主机端模块换新。
+
 ## 测试
 
 - `test/core.test.js`：账本、库存、菜谱推荐、采购、备份；
 - `test/price-memory.test.js`：SQLite 两表、TTL、条件价、地址/时段、偏好确认、隐私字段；
 - `test/privacy-and-offline.test.js`：离线/隐私边界与三模式约束；
 - `test/ui-profile-dashboard.test.js`：三模式、热力图起止日聚合与本地 HTTP/session 路径；
-- `test/plugin-and-cli.test.js`：DSH 工具注册、中止信号与 CLI。
+- `test/howtocook.test.js`：HowToCook 数据完整性/去重/来源、用量归一原文保留、个人与内置合并检索且内置只读、库存推荐与来源标记；
+- `test/plugin-and-cli.test.js`：DSH 工具注册、配方检索入口、中止信号与 CLI。
 
-全部测试使用临时目录；运行 `npm test`。
+全部测试使用临时目录；运行 `npm test`（共 30 项，6 个测试文件）。当前验证环境 Node.js 26，Node.js 22.5 为声明的最低运行版本，未单独逐版本回归。

@@ -1,5 +1,6 @@
 # Local user data — never commit
-data/
+data/*
+!data/howtocook-recipes.json
 plans/
 archive/
 ocr-prototype/
