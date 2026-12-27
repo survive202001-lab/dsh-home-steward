@@ -6,6 +6,7 @@ import { defaultPreferencesFile } from './preferences.js'
 import { ProfileStore, healthMealAvailable, inventoryEnabled, modeLabel, workUsageEnabled } from './profile.js'
 import { buildDashboard } from './dashboard.js'
 import { loadHowToCookRecipes } from './howtocook.js'
+import { defaultAccountBalanceFile, defaultDshUsageFile, dshUsageToRecords, loadCachedAccountBalance, loadDshUsageActivity } from './dsh-usage.js'
 import {
   HEALTH_GROUPS,
   WORK_PLAN_LABELS,
@@ -125,7 +126,7 @@ function compareNullableDate(a, b) {
 }
 
 export class HomeSteward {
-  constructor({ dataFile, store, now, priceDbFile, preferencesFile, priceMemory, profileFile, profileStore, usageFile = process.env.HOME_STEWARD_USAGE_FILE || null, builtInRecipes = [] } = {}) {
+  constructor({ dataFile, store, now, priceDbFile, preferencesFile, priceMemory, profileFile, profileStore, usageFile = process.env.HOME_STEWARD_USAGE_FILE || null, dshUsageFile = null, accountBalanceFile = null, builtInRecipes = [] } = {}) {
     this.store = store || new JsonStore(dataFile)
     this.now = now || (() => new Date())
     this.priceDbFile = priceDbFile
@@ -133,6 +134,8 @@ export class HomeSteward {
     this.priceMemory = priceMemory
     this.profileStore = profileStore || new ProfileStore({ file: profileFile, now: this.now })
     this.usageFile = usageFile
+    this.dshUsageFile = dshUsageFile
+    this.accountBalanceFile = accountBalanceFile
     this.builtInRecipes = Array.isArray(builtInRecipes) ? builtInRecipes : []
   }
 
@@ -234,7 +237,7 @@ export class HomeSteward {
 
   profileUpdate(payload) {
     const allowed = {}
-    for (const key of ['mode', 'monthStartDay', 'rolePrompt', 'preferences', 'checkinSettings', 'healthMealMode']) if (payload[key] !== undefined) allowed[key] = payload[key]
+    for (const key of ['mode', 'monthStartDay', 'rolePrompt', 'preferences', 'checkinSettings', 'healthMealMode', 'linkedConversationId', 'linkedConversationTitle']) if (payload[key] !== undefined) allowed[key] = payload[key]
     const profile = this.profileStore.update(allowed)
     return this.#response('profile_update', `已保存小管家设置：${modeLabel(profile.mode)}模式，月起始日 ${profile.monthStartDay} 日`, { profile })
   }
@@ -250,6 +253,8 @@ export class HomeSteward {
     const stockEnabled = inventoryEnabled(profile.mode)
     const activeInventory = stockEnabled ? state.inventory.filter((item) => item.quantity > 0) : []
     const workEnabled = workUsageEnabled(profile.mode)
+    const dshUsage = this.dshUsageFile ? loadDshUsageActivity(this.dshUsageFile) : { available: false, reason: '未启用 DSH 用量读取。', days: [] }
+    const accountBalance = this.accountBalanceFile ? loadCachedAccountBalance(this.accountBalanceFile) : { available: false, reason: '未启用账号余额缓存。' }
     const checkinData = this.#checkinData(state, today, stockEnabled)
     const workReview = workEnabled ? this.#workReview(profile, state, today) : { available: false, reason: '当前为居家模式，未启用工作用量计划。', plan: null }
     const data = {
@@ -267,6 +272,8 @@ export class HomeSteward {
       transactionCount: state.transactions.length,
       checkins: checkinData,
       workReview,
+      dshUsage,
+      accountBalance,
       healthMeal: {
         available: healthMealAvailable(profile.mode),
         enabled: healthMealAvailable(profile.mode) && profile.healthMealMode === true,
@@ -1155,16 +1162,26 @@ export class HomeSteward {
   #usageRecords(state) {
     const snapshot = loadUsageSnapshot(this.usageFile)
     const known = new Set(state.workUsage.map((entry) => entry.externalId).filter(Boolean))
-    const external = snapshot.records
+    const legacy = snapshot.records
       .filter((entry) => entry && typeof entry === 'object' && (!entry.externalId || !known.has(entry.externalId)))
       .map((entry, index) => ({ ...entry, id: entry.id || `snap_${index + 1}`, source: 'local-snapshot', externalId: entry.externalId || null }))
-    return { records: [...state.workUsage, ...external], snapshot }
+    const dshActivity = this.dshUsageFile ? loadDshUsageActivity(this.dshUsageFile) : { available: false, days: [] }
+    const automatic = dshUsageToRecords(dshActivity).filter((entry) => !known.has(entry.externalId)).map((entry, index) => ({ ...entry, id: `dsh_${entry.unit}_${entry.date}_${index}` }))
+    return {
+      records: [...state.workUsage, ...legacy, ...automatic],
+      snapshot,
+      externalCount: legacy.length + automatic.length,
+      legacyCount: legacy.length,
+      automaticCount: automatic.length,
+      dshActivity,
+    }
   }
 
   #workReview(profile, state, today) {
-    const { records, snapshot } = this.#usageRecords(state)
+    const { records, snapshot, externalCount, automaticCount } = this.#usageRecords(state)
     const result = reviewWorkUsage(profile.workUsagePlan, records, { today, monthStartDay: profile.monthStartDay })
-    if (result.available && snapshot.records.length) result.coverage = 'local-snapshot'
+    if (result.available && automaticCount > 0) result.coverage = 'account-ledger'
+    else if (result.available && externalCount > 0) result.coverage = 'local-snapshot'
     if (!result.available && this.usageFile && snapshot.reason && profile.workUsagePlan) result.reason = `${result.reason} ${snapshot.reason}`
     return result
   }
@@ -1245,5 +1262,7 @@ export class HomeSteward {
 
 export function createSteward(options) {
   const builtInRecipes = options?.builtInRecipes ?? loadHowToCookRecipes().recipes
-  return new HomeSteward({ ...options, builtInRecipes })
+  const dshUsageFile = options && Object.prototype.hasOwnProperty.call(options, 'dshUsageFile') ? options.dshUsageFile : defaultDshUsageFile()
+  const accountBalanceFile = options && Object.prototype.hasOwnProperty.call(options, 'accountBalanceFile') ? options.accountBalanceFile : defaultAccountBalanceFile()
+  return new HomeSteward({ ...options, dshUsageFile, accountBalanceFile, builtInRecipes })
 }

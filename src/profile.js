@@ -15,6 +15,8 @@ export const defaultProfileFile = () =>
   process.env.HOME_STEWARD_PROFILE || path.join(ROOT, 'data', 'steward-profile.json')
 
 const text = (value, fallback = '') => (typeof value === 'string' ? value.slice(0, 4000) : fallback)
+const conversationId = (value) => (typeof value === 'string' ? value.trim().slice(0, 200) : '')
+const conversationTitle = (value) => (typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, 160) : '')
 
 export function emptyProfile(nowIso = new Date().toISOString()) {
   return {
@@ -27,6 +29,8 @@ export function emptyProfile(nowIso = new Date().toISOString()) {
     healthMealMode: false,
     workUsagePlan: null,
     workUsagePlanHistory: [],
+    linkedConversationId: '',
+    linkedConversationTitle: '',
     createdAt: nowIso,
     updatedAt: nowIso,
   }
@@ -52,6 +56,8 @@ function normalize(raw, nowIso) {
     healthMealMode: raw.healthMealMode === true,
     workUsagePlan: raw.workUsagePlan ? normalizeWorkUsagePlan(raw.workUsagePlan) : null,
     workUsagePlanHistory: Array.isArray(raw.workUsagePlanHistory) ? raw.workUsagePlanHistory.slice(-50) : [],
+    linkedConversationId: conversationId(raw.linkedConversationId),
+    linkedConversationTitle: conversationId(raw.linkedConversationId) ? conversationTitle(raw.linkedConversationTitle) : '',
     createdAt: typeof raw.createdAt === 'string' ? raw.createdAt : nowIso,
     updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : nowIso,
   }
@@ -109,6 +115,17 @@ export class ProfileStore {
     }
     if (patch.workUsagePlan !== undefined) next.workUsagePlan = patch.workUsagePlan === null ? null : normalizeWorkUsagePlan(patch.workUsagePlan)
     if (patch.workUsagePlanHistory !== undefined) next.workUsagePlanHistory = patch.workUsagePlanHistory.slice(-50)
+    if (patch.linkedConversationId !== undefined) {
+      if (patch.linkedConversationId !== null && typeof patch.linkedConversationId !== 'string') throw new StewardError('INVALID_CONVERSATION', '关联对话 ID 必须是字符串或 null')
+      const id = conversationId(patch.linkedConversationId)
+      if (id && !/^[A-Za-z0-9._:-]{1,200}$/.test(id)) throw new StewardError('INVALID_CONVERSATION', '关联对话 ID 格式无效')
+      next.linkedConversationId = id
+      if (!id || id !== current.linkedConversationId) next.linkedConversationTitle = ''
+    }
+    if (patch.linkedConversationTitle !== undefined) {
+      if (patch.linkedConversationTitle !== null && typeof patch.linkedConversationTitle !== 'string') throw new StewardError('INVALID_CONVERSATION_TITLE', '关联对话标题必须是字符串或 null')
+      next.linkedConversationTitle = next.linkedConversationId ? conversationTitle(patch.linkedConversationTitle) : ''
+    }
     if (patch.preferences !== undefined) {
       if (!patch.preferences || typeof patch.preferences !== 'object' || Array.isArray(patch.preferences)) {
         throw new StewardError('INVALID_PREFERENCES', 'preferences 必须是对象')

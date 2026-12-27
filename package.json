@@ -1,6 +1,6 @@
 {
   "name": "@bluefish/dsh-home-steward",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "description": "鲸鱼小管家：居家/工作/混合三模式、每日活动热力图、离线预算、冰箱库存、前日消耗打卡、工作用量计划、可选健康膳食检查、SQLite 价格记忆、HowToCook 373 道内置菜谱、采购清单与提醒的原生 DSH 插件。安装或更新后请完全重启 DSH 生效。",
   "license": "MIT",
   "type": "module",
@@ -8,9 +8,11 @@
   "exports": {
     ".": "./lib/index.js",
     "./client": "./client.js",
+    "./icon": "./assets/icon.png",
     "./package.json": "./package.json"
   },
   "files": [
+    "assets/icon.png",
     "client.js",
     "lib",
     "src",
@@ -19,6 +21,7 @@
     "data/howtocook-recipes.json",
     "skills",
     "docs",
+    "prompts",
     "THIRD_PARTY_NOTICES.md",
     "cordis.patch.yml"
   ],
@@ -26,7 +29,7 @@
     "home-steward": "./bin/steward.js"
   },
   "scripts": {
-    "test": "node --test --test-isolation=none test/core.test.js test/privacy-and-offline.test.js test/plugin-and-cli.test.js test/price-memory.test.js test/ui-profile-dashboard.test.js test/vnext.test.js test/howtocook.test.js",
+    "test": "node --test --test-isolation=none test/core.test.js test/privacy-and-offline.test.js test/plugin-and-cli.test.js test/price-memory.test.js test/ui-profile-dashboard.test.js test/vnext.test.js test/howtocook.test.js test/account-usage.test.js test/prompt-skill.test.js",
     "demo:price-memory": "node scripts/price-memory-demo.js"
   },
   "dsh": {

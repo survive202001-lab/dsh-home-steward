@@ -21,6 +21,8 @@ test('三模式档案默认居家，月起始日 26，修改可持久化并留�
   assert.equal(initial.data.profile.mode, 'home')
   assert.equal(initial.data.profile.monthStartDay, 26)
   assert.equal(initial.data.profile.rolePrompt, '')
+  assert.equal(initial.data.profile.linkedConversationId, '')
+  assert.equal(initial.data.profile.linkedConversationTitle, '')
   const saved = steward.dispatch('profile_update', { mode: 'work', monthStartDay: 15, rolePrompt: '说话简洁', preferences: { work: '先列清单', interests: '鲸鱼' } })
   assert.equal(saved.data.profile.mode, 'work')
   assert.equal(saved.data.profile.preferences.interests, '鲸鱼')
@@ -29,6 +31,28 @@ test('三模式档案默认居家，月起始日 26，修改可持久化并留�
   assert.ok(fs.readdirSync(path.join(path.dirname(options.profileFile), 'backups')).length >= 1)
   assert.throws(() => steward.dispatch('profile_update', { mode: 'holiday' }), /home/)
   assert.throws(() => steward.dispatch('profile_update', { monthStartDay: 99 }), /1–31/)
+})
+
+test('关联对话可持久化、改名、改绑并解除；不保存对话正文', (t) => {
+  const { steward, options } = tempSteward(t)
+  const id = 'session-6e33d3d8-98e7-4580-8e44-c1ed4535be15'
+  let saved = steward.dispatch('profile_update', { linkedConversationId: id, linkedConversationTitle: '  小管家\n通知与打卡  ' }).data.profile
+  assert.equal(saved.linkedConversationId, id)
+  assert.equal(saved.linkedConversationTitle, '小管家 通知与打卡')
+  assert.equal(JSON.parse(fs.readFileSync(options.profileFile, 'utf8')).linkedConversationId, id)
+  saved = steward.dispatch('profile_update', { linkedConversationTitle: '小管家 · 新标题' }).data.profile
+  assert.equal(saved.linkedConversationId, id)
+  assert.equal(saved.linkedConversationTitle, '小管家 · 新标题')
+  assert.equal(steward.dispatch('profile_get').data.profile.linkedConversationTitle, '小管家 · 新标题')
+  saved = steward.dispatch('profile_update', { linkedConversationId: 'session-next' }).data.profile
+  assert.equal(saved.linkedConversationId, 'session-next')
+  assert.equal(saved.linkedConversationTitle, '')
+  assert.throws(() => steward.dispatch('profile_update', { linkedConversationId: 'bad id!' }), /关联对话 ID/)
+  assert.throws(() => steward.dispatch('profile_update', { linkedConversationTitle: { text: 'x' } }), /关联对话标题/)
+  saved = steward.dispatch('profile_update', { linkedConversationId: null }).data.profile
+  assert.equal(saved.linkedConversationId, '')
+  assert.equal(saved.linkedConversationTitle, '')
+  assert.equal('messages' in saved, false)
 })
 
 test('工作模式不启用库存；居家与混合启用库存，账本始终保留', (t) => {
@@ -100,11 +124,14 @@ test('宿主 HTTP 入口返回热力图并可保存模式（同源本地路由�
   assert.equal(snap.json.profile.mode, 'home')
   assert.equal(snap.json.period.start, '2026-11-26')
   assert.equal(snap.json.schedule.tasks[0].title, '每日巡检')
-  const update = await call('POST', '/api/bluefish-home-steward/profile', { mode: 'work', monthStartDay: 1 })
+  const update = await call('POST', '/api/bluefish-home-steward/profile', { mode: 'work', monthStartDay: 1, linkedConversationId: 'session-steward-chat', linkedConversationTitle: '鲸鱼小管家：通知、总结与打卡' })
   assert.equal(update.status, 200)
   assert.equal(update.json.data.profile.mode, 'work')
+  assert.equal(update.json.data.profile.linkedConversationId, 'session-steward-chat')
+  assert.equal(update.json.data.profile.linkedConversationTitle, '鲸鱼小管家：通知、总结与打卡')
   const after = await call('GET', '/api/bluefish-home-steward/dashboard?offset=0')
   assert.equal(after.json.profile.monthStartDay, 1)
+  assert.equal(after.json.profile.linkedConversationId, 'session-steward-chat')
   assert.equal(after.json.period.start, '2026-12-01')
   assert.equal(fs.existsSync(options.profileFile), true)
 })
