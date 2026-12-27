@@ -1,5 +1,5 @@
 window.__ModuleLoader__.load({
-  id: '@bluefish/dsh-home-steward',
+  id: '@survive202001-lab/dsh-home-steward',
   factory(require) {
     const React = require('react')
     const { useState, useEffect, useMemo } = React

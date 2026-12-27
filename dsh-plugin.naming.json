@@ -5,7 +5,7 @@
     "namespace": "bluefish",
     "name": "home-steward",
     "coordinate": "bluefish/home-steward",
-    "packageName": "@bluefish/dsh-home-steward"
+    "packageName": "@survive202001-lab/dsh-home-steward"
   },
   "names": {
     "pluginNames": [

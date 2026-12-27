@@ -11,4 +11,4 @@
 
 - insert:
     - id: bluefish-home-steward
-      name: '@bluefish/dsh-home-steward'
+      name: '@survive202001-lab/dsh-home-steward'

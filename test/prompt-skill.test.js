@@ -47,6 +47,17 @@ test('技能 1.4 写入人格引用、对话绑定、权限边界、主动提醒
 
 test('公开插件导出自有鲸鱼图标，面板绑定并直接打开指定对话', () => {
   const profile = JSON.parse(read('package.json'))
+  assert.match(profile.version, /^\d+\.\d+\.\d+$/)
+  assert.equal(profile.peerDependencies['@deepseek-ai/dsh'], profile.engines.dsh)
+  assert.equal(profile.dsh.engines.dsh, profile.engines.dsh)
+  assert.match(profile.peerDependencies.react, /^\^19\./)
+  assert.ok(profile.files.includes('README.md'))
+  assert.ok(profile.files.includes('CHANGELOG.md'))
+  const readme = read('README.md')
+  assert.ok(readme.includes(`当前版本：**v${profile.version}**`))
+  assert.ok(readme.includes(profile.name))
+  assert.ok(read('CHANGELOG.md').includes(`## v${profile.version} —`))
+  assert.ok(read('docs/发布与下载使用说明.md').includes(`适用版本：**v${profile.version}**`))
   assert.equal(profile.exports['./icon'], './assets/icon.png')
   assert.ok(profile.files.includes('assets/icon.png'))
   const icon = fs.readFileSync(path.join(root, 'assets', 'icon.png'))

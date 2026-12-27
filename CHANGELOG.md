@@ -1,5 +1,21 @@
 # 更新记录
 
+## v0.4.3 — 2026-12-27
+
+### 发布元数据修复
+
+- `package.json` 补齐 `peerDependencies`：`@deepseek-ai/dsh`（与 `engines.dsh` 一致：`>=0.3.0-rc.5 <0.4.0`）和 `react`（`^19.0.0`）；同时补上 `dsh.engines.dsh`，明确宿主版本与客户端 React 由 DSH 提供，插件包不重复安装。
+- `files` 显式包含 `README.md`、`CHANGELOG.md`，确保 npm 包与 GitHub 仓库的版本说明一致。
+- README 与《发布与下载使用说明》更新到 v0.4.3，并在 README 的环境要求中写明宿主 peer 依赖；发布元数据回归断言纳入既有 50 项测试。
+
+## v0.4.2 — 2026-12-27
+
+### 修复与发布
+
+- npm 发布名调整为当前 npm 账号拥有的 `@survive202001-lab/dsh-home-steward`；`package.json`、`cordis.patch.yml`、`client.js` 和插件命名记录同步更新，并补全仓库元数据。
+- README 与《发布与下载使用说明》补充 npm 安装命令，并保持 GitHub Release 与 npm 包内容一致。
+- 移除无法被 npm 正常识别的 `bin` 发布声明；仓库内仍可直接用 `node bin/steward.js` 调用 CLI。回归 50 项通过。
+
 ## v0.4.1 — 2026-12-27
 
 ### 新增
