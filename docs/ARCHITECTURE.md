@@ -41,7 +41,7 @@
 3. 切换一次模式并刷新验证持久化；
 4. 若有问题，按 `data/backups/` 中自动备份恢复 profile/账本。
 
-版本支持口径：`package.json` 声明 DSH `>=0.3.0-rc.5 <0.4.0`、Node.js `>=22.5`（原生依赖内置 `node:sqlite` 与 ESM）。当前在 DSH 0.3.0-rc.5 Windows 桌面端做过真机界面验证；Linux/macOS 与其他 DSH 版本未实测。安装/更新后必须完全重启 DSH；刷新或仅重启页面不保证主机端模块换新。
+版本支持口径：`package.json` 声明 DSH `>=0.4.0-rc.1 <0.5.0`、Node.js `>=22.5`（原生依赖内置 `node:sqlite` 与 ESM）。当前在 DSH 0.4.0-rc.1 Windows 桌面端运行并验证；Linux/macOS 与其他 DSH 版本未实测。安装/更新后必须完全重启 DSH；刷新或仅重启页面不保证主机端模块换新。
 
 ## 测试
 
