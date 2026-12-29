@@ -70,7 +70,7 @@ window.__ModuleLoader__.load({
     const MODE_INFO = {
       home: { icon: '🏠', label: '居家模式', hint: '库存、菜谱、采购和预算联动；只记录日常生活偏好。', done: '已切到居家模式' },
       work: { icon: '💼', label: '工作模式', hint: '不启用冰箱库存；账本与采购仍可查看，工作偏好单独保存。', done: '已切到工作模式：库存操作已停用，账本和任务照常保留' },
-      mixed: { icon: '🧩', label: '混合模式', hint: '居家库存、菜谱、采购与工作安排同时启用；日常偏好和工作偏好都可使用。', done: '已切到混合模式：居家库存与工作安排都启用' },
+      mixed: { icon: '🧩', label: '混合模式', hint: '居家库存、菜谱、采购与工作安排同时启用；日常偏好和工作偏好都可使用；生活账与工作账分账记录、一起安排一起算。', done: '已切到混合模式：居家库存与工作安排都启用' },
     }
     function Logo() {
       return h('img', { src: WHALE_ICON, width: 17, height: 17, alt: '鲸鱼小管家图标', draggable: false })
@@ -247,6 +247,13 @@ window.__ModuleLoader__.load({
           draft.usageType === 'daily_monthly' ? h('label', { className: 'bfs-label' }, '每日上限', h('input', { className: 'bfs-input', type: 'number', min: 0, step: draft.usageUnit === 'tokens' ? 1 : 0.01, value: draft.usageDailyLimit, onChange: (e) => setDraft({ ...draft, usageDailyLimit: e.target.value }) })) : null,
           draft.usageType === 'stage' ? h('label', { className: 'bfs-label' }, '阶段列表（每行：名称|开始日期|结束日期|上限|备注可空）', h('textarea', { className: 'bfs-text', value: draft.usageStages, placeholder: '整理菜谱库|2026-12-26|2027-01-05|20|例如这样填', onChange: (e) => setDraft({ ...draft, usageStages: e.target.value }) }), h('span', { className: 'bfs-hint' }, '日期格式 YYYY-MM-DD，结束日期不含当天；阶段时间不能重叠。只统计匹配阶段内的记录。')) : null,
           h('div', { className: 'bfs-actions' }, workPlan ? h('button', { className: 'bfs-btn', disabled: saving, onClick: () => callAction('work_usage_plan_set', { pause: true }, '已暂停工作用量计划；历史计划保留。') }, '暂停当前计划') : null, h('button', { className: 'bfs-btn primary', disabled: saving, onClick: saveWorkPlan }, workPlan ? '切换/更新计划' : '保存用量计划'))) : null) : null
+      const mixed = data.mixedSummary
+      const mixedCard = profile.mode === 'mixed' && mixed ? h('div', { className: 'bfs-card' },
+        h('div', { className: 'bfs-cardhead' }, h('h2', { className: 'bfs-cardtitle' }, '🧩 混合模式：生活账 + 工作账一起算'), h('span', { className: `bfs-pill ${mixed.combined?.available ? '' : 'warn'}` }, mixed.combined?.available ? `合计 ${mixed.combined.remainingText}` : '暂不能合计')),
+        h('div', { className: 'bfs-sub', style: { marginBottom: 9 } }, mixed.note),
+        h('div', { className: 'bfs-item' }, h('b', null, `🏠 ${mixed.life.label}`), h('small', null, mixed.life.budgetSet ? `预算 ${mixed.life.totalText} · 已花 ${mixed.life.spentText} · ${mixed.life.overBudget ? `超支 ${mixed.life.overByText}` : `剩余 ${mixed.life.remainingText}`}` : `本月已花 ${mixed.life.spentText} · 尚未设置预算`)),
+        h('div', { className: 'bfs-item', style: { marginTop: 8 } }, h('b', null, `💼 ${mixed.work.label}`), h('small', null, mixed.work.available ? `已用 ${mixed.work.usedText} · 上限 ${mixed.work.limitText} · 剩余 ${mixed.work.remainingText}${mixed.work.overByText ? ` · 超支 ${mixed.work.overByText}` : ''}` : (mixed.work.reason || '暂不可用'))),
+        h('div', { className: 'bfs-item', style: { marginTop: 8 } }, h('b', null, '🧮 两账合计可安排'), h('small', null, mixed.combined?.available ? `${mixed.combined.remainingText}（生活账剩余 ${yuanText(mixed.combined.lifeRemainingYuan)} + 工作账剩余 ${yuanText(mixed.combined.workRemainingYuan)}；分账记录，不互相填充）` : (mixed.combined?.reason || '暂不能合计')))) : null
       const sessionOptions = conversationState.sessions.map((item) => h('option', { key: item.id, value: item.id }, `${item.title}${item.current ? '（当前打开的对话）' : ''}`))
       const bindingCard = h('div', { className: 'bfs-card', style: { marginBottom: 18 } },
         h('div', { className: 'bfs-cardhead' }, h('h2', { className: 'bfs-cardtitle' }, '🔗 管家对话绑定'), h('span', { className: `bfs-pill ${linkedId ? '' : 'warn'}` }, linkedId ? '已绑定' : '未绑定')),
@@ -291,6 +298,7 @@ window.__ModuleLoader__.load({
                 h('button', { className: 'bfs-btn', disabled: refreshingBalance, onClick: refreshAccountBalance }, refreshingBalance ? '同步中…' : '刷新余额')),
               h('div', { style: { fontSize: 20, fontWeight: 800, color: '#086d78', margin: '4px 0 2px' } }, balanceText),
               h('small', null, balanceDetail))),
+            mixedCard,
             checkinCard,
             healthCard,
             workCard,

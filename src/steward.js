@@ -55,6 +55,11 @@ function roundQuantity(value) {
   return Math.round(value * 1000) / 1000
 }
 
+function mixedUsageText(unit, value) {
+  if (unit === 'tokens') return `${Math.round(Number(value || 0)).toLocaleString('en-US')} tokens`
+  return `¥${Number(value || 0).toFixed(2)}`
+}
+
 // 菜谱用的是通用食材名，库存常带品种/工艺前缀（如“原切冷冻去皮鸡胸肉”）。
 // 只允许通用名作为库存名的完整后缀，或后接括号说明，避免把“番茄酱”当成“番茄”。
 const INGREDIENT_ALIASES = new Map([
@@ -257,6 +262,7 @@ export class HomeSteward {
     const accountBalance = this.accountBalanceFile ? loadCachedAccountBalance(this.accountBalanceFile) : { available: false, reason: '未启用账号余额缓存。' }
     const checkinData = this.#checkinData(state, today, stockEnabled)
     const workReview = workEnabled ? this.#workReview(profile, state, today) : { available: false, reason: '当前为居家模式，未启用工作用量计划。', plan: null }
+    const mixedSummary = this.#mixedSummary(profile, budget, workReview)
     const data = {
       today,
       generatedAt: date.toISOString(),
@@ -272,6 +278,7 @@ export class HomeSteward {
       transactionCount: state.transactions.length,
       checkins: checkinData,
       workReview,
+      mixedSummary,
       dshUsage,
       accountBalance,
       healthMeal: {
@@ -280,7 +287,68 @@ export class HomeSteward {
         groups: HEALTH_GROUPS,
       },
     }
-    return this.#response('dashboard', `${view.period.label}：${view.activeDays} 天有记录，共 ${view.totalActions} 条本地活动；${stockEnabled ? `冰箱 ${activeInventory.length} 项` : '工作模式不启用库存'}`, data)
+    return this.#response('dashboard', `${view.period.label}：${view.activeDays} 天有记录，共 ${view.totalActions} 条本地活动；${stockEnabled ? `冰箱 ${activeInventory.length} 项` : '工作模式不启用库存'}${mixedSummary ? `；混合模式：${mixedSummary.text}` : ''}`, data)
+  }
+
+  #mixedSummary(profile, budget, workReview) {
+    if (profile.mode !== 'mixed') return null
+    const lifeRemainingCents = budget.budgetSet && budget.remainingCents !== null ? budget.remainingCents : null
+    const workAvailable = workReview?.available === true
+    const workUnit = workAvailable ? (workReview.unit || 'yuan') : null
+    const workRemaining = workAvailable ? Number(workReview.remaining) : null
+    const canCombine = lifeRemainingCents !== null && workAvailable && workUnit === 'yuan' && Number.isFinite(workRemaining)
+    const life = {
+      label: '生活账（伙食）',
+      month: budget.month,
+      budgetSet: budget.budgetSet,
+      totalText: budget.totalText,
+      spentText: budget.spentText,
+      remainingText: budget.remainingText,
+      overBudget: budget.overBudget,
+      overByText: budget.overBudget ? formatYuan(budget.overByCents) : null,
+    }
+    const work = {
+      label: '工作账（DSH 用量）',
+      available: workAvailable,
+      reason: workAvailable ? null : (workReview?.reason || '尚未取得可信用量数据。'),
+      unit: workUnit,
+      planType: workReview?.type || workReview?.plan?.type || null,
+      stageName: workReview?.stageName || null,
+      period: workReview?.period || null,
+      usedText: workAvailable ? mixedUsageText(workUnit, workReview.used) : null,
+      limitText: workAvailable ? mixedUsageText(workUnit, workReview.limit) : null,
+      remainingText: workAvailable ? mixedUsageText(workUnit, workReview.remaining) : null,
+      overByText: workAvailable && Number(workReview.overBy) > 0 ? mixedUsageText(workUnit, workReview.overBy) : null,
+      status: workReview?.status || null,
+      statusLabel: workAvailable ? (workReview?.statusLabel || null) : '不可用',
+    }
+    let reason = null
+    if (!budget.budgetSet) reason = '生活账本月尚未设置预算，不能计算两账合计。'
+    else if (!workAvailable) reason = '工作账当前不可用，只能分别查看，不能计算两账合计。'
+    else if (workUnit !== 'yuan') reason = '工作账单位是 tokens，与生活账人民币不同单位，不能相加。'
+    const combined = {
+      currency: 'yuan',
+      available: canCombine,
+      reason: canCombine ? null : reason,
+      lifeRemainingYuan: canCombine ? Math.round(lifeRemainingCents) / 100 : null,
+      workRemainingYuan: canCombine ? Math.round(workRemaining * 100) / 100 : null,
+      remainingYuan: canCombine ? Math.round(lifeRemainingCents + workRemaining * 100) / 100 : null,
+      remainingText: canCombine ? `¥${((lifeRemainingCents + workRemaining * 100) / 100).toFixed(2)}` : null,
+    }
+    const parts = [
+      `生活账：${budget.budgetSet ? `本月已花 ${budget.spentText}，${budget.overBudget ? `超支 ${formatYuan(budget.overByCents)}` : `剩余 ${budget.remainingText}`}` : `本月已花 ${budget.spentText}，未设预算`}`,
+      `工作账：${workAvailable ? `${mixedUsageText(workUnit, workReview.used)} / ${mixedUsageText(workUnit, workReview.limit)}，${workReview.statusLabel || '正常'}` : '不可用'}`,
+    ]
+    if (canCombine) parts.push(`两账合计可安排 ${combined.remainingText}（分账记录，一起安排、一起算）`)
+    else parts.push(`暂不能合计${reason ? `：${reason}` : ''}`)
+    return {
+      mode: 'mixed',
+      note: '生活账与工作账仍分账记录、互不填充；混合模式下两本账一起安排、一起算，只有同币种（人民币元）才合计剩余。',
+      life,
+      work,
+      combined,
+      text: parts.join('；') + '。',
+    }
   }
 
   #budgetStatus(state, month) {
@@ -501,6 +569,9 @@ export class HomeSteward {
     const stockEnabled = inventoryEnabled(profile.mode)
     const month = today.slice(0, 7)
     const budget = this.#budgetStatus(state, month)
+    const workEnabled = workUsageEnabled(profile.mode)
+    const workReview = workEnabled ? this.#workReview(profile, state, today) : { available: false, reason: '当前为居家模式，未启用工作用量计划。', plan: null }
+    const mixedSummary = this.#mixedSummary(profile, budget, workReview)
     const reminders = this.#reminderData(state, date, today)
     const recipes = this.#recommend(state, today, date, { limit: 3 })
     const openShopping = state.shoppingList.filter((item) => item.status === 'open')
@@ -516,10 +587,13 @@ export class HomeSteward {
       ...(stockEnabled ? [`冰箱 ${activeInventory.length} 项有库存；${reminders.expired.length + reminders.expiring.length} 项过期/临期；${reminders.lowStock.length} 项低库存`] : ['工作模式：不启用冰箱库存']),
       `待买 ${openShopping.length} 项：${['morning', 'night', 'any'].map((slot) => `${SLOT_LABEL[slot]} ${openShopping.filter((item) => item.slot === slot).length}`).join('，')}`,
       `推荐：${recipeLine}`,
+      ...(mixedSummary ? [`混合模式：${mixedSummary.text}`] : []),
     ]
     return this.#response('overview', lines.join('；'), {
       today,
       budget,
+      workReview,
+      mixedSummary,
       inventory: stockEnabled ? { activeCount: activeInventory.length, expired: reminders.expired, expiring: reminders.expiring, lowStock: reminders.lowStock } : { enabled: false, activeCount: 0, expired: [], expiring: [], lowStock: [] },
       shopping: openShopping.length,
       recipes,
@@ -1245,7 +1319,9 @@ export class HomeSteward {
     const profile = this.profileStore.load()
     const today = this.#today(state, this.#nowDate())
     const review = this.#workReview(profile, state, today)
-    return this.#response('work_usage_review', review.available ? review.summary : review.reason, { review, plan: profile.workUsagePlan, planHistory: profile.workUsagePlanHistory })
+    const mixedSummary = profile.mode === 'mixed' ? this.#mixedSummary(profile, this.#budgetStatus(state, today.slice(0, 7)), review) : null
+    const summary = review.available ? review.summary : review.reason
+    return this.#response('work_usage_review', mixedSummary ? `${summary}；混合模式：${mixedSummary.text}` : summary, { review, plan: profile.workUsagePlan, planHistory: profile.workUsagePlanHistory, mixedSummary })
   }
 
   healthCheck(payload) {

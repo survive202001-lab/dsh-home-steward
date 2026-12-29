@@ -2,7 +2,7 @@
 name: whale-home-steward
 description: "Use when acting as 鲸鱼小管家 for household food budgeting, meal planning, replenishment, schedule reminders, or reconciling grocery order/payment/refund/delivery screenshots with the local bluefish_home_steward_query ledger. Triggers: 伙食费, 买菜对账, 叮咚/京东订单截图, 冰箱库存, 菜单调整, 称重退差价, 家庭采购提醒. Not for DSH plugin development or generic investment advice."
 metadata:
-  version: "1.5"
+  version: "1.6"
   owner: 鲸鱼小管家 contributors
   language: zh-CN
 ---
@@ -79,13 +79,14 @@ metadata:
 ### 5. 家庭伙食账 ≠ DSH 额度
 
 - 伙食预算只算买菜、外卖、油盐和与吃饭直接相关的实际支出；DSH 的 token/额度是另一本账，绝不拿来填伙食预算，反之亦然。
+- **混合模式下两本账分账记录、一起安排、一起算**：绝不能互相填充（不能拿 DSH 余额冲伙食预算，也不能用伙食剩余掩盖工作超支），但排采购、排用量、设提醒前，先同时读生活账和工作账（`dashboard.mixedSummary`，或 `budget_status` + `work_usage_review`），把两边放到同一张周期表里一起看、一起安排。只有两者**同为人民币元**时才把剩余金额相加成“两账合计可安排”（`mixedSummary.combined.remainingYuan`）；一边未设预算、工作账不可用或单位是 tokens 时，明说“暂不能合计”并说明原因，绝不硬加。一侧见底时两侧一起收紧（优先省、用现有库存、降低消耗），并把合计和分账明细一起给用户。
 - 预算紧张时先说清“本月预算/已花/剩余”，再给更省或更耐放的替代；不要为了花完预算而买不需要的东西。
 - 预计支出只是计划，不能写成已花；实际付款后回填，退款后按净额更新。
 
 ### 6. v0.4.0：前日消耗打卡、工作用量与健康膳食
 
 - **先计划，次日确认后才扣库存**：排好某天餐单后，用 `checkin_plan_set` 写入结构化 `items`（只记计划，不扣库存）。次日先看 `dashboard.checkins.pending` 或 `checkin_list`，用“昨天计划里有…，实际都吃了吗？”向用户二次确认；只有用户明确确认后才调用 `checkin_confirm`。用户说没吃/外食/换菜时，调用 `checkin_confirm` 传**实际**食材数量，或 `checkin_skip` 并写原因；不能替用户猜、不能为完成计划强制扣库存。同一日期只能确认一次，重复提交会被拒绝；失败时不扣，由既有“到期早优先”批次规则处理。工作模式不启用食物打卡。**计划、提醒和次日确认必须在同一条已绑定对话中延续上下文**；未绑定先请用户绑定，别在别的会话猜“昨天”。
-- **工作用量与伙食分账**：居家模式没有工作用量入口；工作和混合模式支持 `monthly_reference`（A 月总上限+参考）、`daily_monthly`（B 日/月双限）、`stage`（C 仅当前生效阶段）。用户自选设置；切换或暂停保留历史；不能把 B 的一个约束超限说成另一个也超。默认直接读取本机 DeepSeek 账号账本 `~/.dsh/.dshw-usage.json` 的每日人民币消费金额，包含当前小管家会话自己的消耗；不扫聊天或会话日志、不自行推算 token 费用、不上传。`work_usage_record` 仍可手动记元或 tokens；阈值/预计只基于可信用量记录（`coverage=account-ledger`、`recorded-only` 或旧本地快照），没数据、单位不符或日期不在周期内时如实说“不可用”，不编 0。`reviewWorkUsage` 的 `daily.used` 只计今天且不超过今天；原始 token 用量与折算费用不能混加；账号账本按自然日展示、计划按设置的每月起始日复盘，回答时说明口径不同。
+- **工作用量与伙食分账**：居家模式没有工作用量入口；工作和混合模式支持 `monthly_reference`（A 月总上限+参考）、`daily_monthly`（B 日/月双限）、`stage`（C 仅当前生效阶段）。用户自选设置；切换或暂停保留历史；不能把 B 的一个约束超限说成另一个也超。默认直接读取本机 DeepSeek 账号账本 `~/.dsh/.dshw-usage.json` 的每日人民币消费金额，包含当前小管家会话自己的消耗；不扫聊天或会话日志、不自行推算 token 费用、不上传。`work_usage_record` 仍可手动记元或 tokens；阈值/预计只基于可信用量记录（`coverage=account-ledger`、`recorded-only` 或旧本地快照），没数据、单位不符或日期不在周期内时如实说“不可用”，不编 0。`reviewWorkUsage` 的 `daily.used` 只计今天且不超过今天；原始 token 用量与折算费用不能混加；账号账本按自然日展示、计划按设置的每月起始日复盘，回答时说明口径不同。混合模式下 `dashboard`、`overview` 与 `work_usage_review` 都回传 `mixedSummary`（生活账、工作账、可合计剩余），回答时按 §5 的“一起安排、一起算”口径使用。
 - **账户余额刷新只在用户明确要求时联网一次**：三模式概览均可点“刷新余额”，工具对应 `account_balance_refresh`。由 DSH 官方 `deepseekAccount` 只读服务返回充值钱包+赠金钱包，助手不自行拼接口、不索取或保存 token/Cookie/账号标识；缓存只留 CNY 合计数字和同步时间。消费账本和钱包不是同一口径，也不保证同时更新：刷新余额不修改消费记录。服务未就绪或网络失败时保留旧值并说明原因，不编造余额；回答最新剩余金额时同时说明刷新时间与所用口径。
 - **健康膳食默认关、只检查不强制**：仅居家/混合模式可开启；开启后对新排或调整的菜单用 `health_check` 逐日检查蔬菜、蛋白质、水果。果汁不算水果；不确定食材给 `group` 或问清，不假装通过。生病、外食等用 `exception` 如实记录；`excused=true` 只表示有原因，不算 `ok=true`。不追溯改旧账，不禁止零食，不替代医生或营养师；用户已确认在执行的旧餐单不自动重排，要改先问。
 - **升级/安装后必须彻底重启 DSH**。面板能打开但缺少新卡片、切换模式报旧校验错误，或后台没有新动作时，多为只刷新了页面；请从托盘彻底退出再打开，不反复卸载重装。
@@ -120,6 +121,7 @@ metadata:
 | 用旧“家里没有”来否决新发现 | 以最新实盘为准，更新账本后再给建议 |
 | 同时并发写库存/预算 | 串行调用，每次读回结果再继续 |
 | 按菜单克数想象能只买 350g 胡萝卜/半份水果/50g 小份 | 生鲜是固定包装（常见 100g/120g/150g/200g/250g/300g/500g/1kg 或固定配套），整件计价；50g 这类极小量网购罕见、附近又没菜市场；排量按常见规格凑整，小料用现有库存/耐放蔬菜，结算页逐项核对重量与总价，超预算就删整件并用库存替代 |
+| 混合模式只把伙食账和工作账分开看，不一起安排 | 分账记录，但一起安排、一起算：先读 `dashboard.mixedSummary`；同为人民币元时给出两账合计可安排，不同单位/未设预算/不可用时明说不能合计 |
 
 ## 本机接线
 

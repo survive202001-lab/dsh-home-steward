@@ -54,6 +54,38 @@ test('vNext 默认值兼容旧档案，模式权限按矩阵生效', (t) => {
   assert.ok(fs.existsSync(dir))
 })
 
+test('混合模式两本账一起算：同币种才合计，未设预算/不可用/tokens 时明说不能合计', (t) => {
+  const { steward } = make(t, '2026-12-10T10:00:00+08:00')
+  assert.equal(steward.dispatch('dashboard').data.mixedSummary, null, '居家模式不产混合摘要')
+  steward.dispatch('profile_update', { mode: 'mixed' })
+  steward.dispatch('work_usage_plan_set', { type: 'monthly_reference', unit: 'yuan', monthlyLimit: 80 })
+  let dash = steward.dispatch('dashboard')
+  assert.equal(dash.data.mixedSummary.mode, 'mixed')
+  assert.equal(dash.data.mixedSummary.combined.available, false)
+  assert.match(dash.data.mixedSummary.combined.reason, /尚未设置预算/)
+  steward.dispatch('budget_set', { month: '2026-12', totalYuan: 100 })
+  steward.dispatch('expense_add', { amountYuan: 30, category: '买菜' })
+  steward.dispatch('work_usage_record', { date: '2026-12-09', yuan: 50 })
+  dash = steward.dispatch('dashboard')
+  const mixed = dash.data.mixedSummary
+  assert.equal(mixed.combined.available, true)
+  assert.equal(mixed.combined.lifeRemainingYuan, 70)
+  assert.equal(mixed.combined.workRemainingYuan, 30)
+  assert.equal(mixed.combined.remainingYuan, 100)
+  assert.match(mixed.text, /合计可安排/)
+  assert.match(dash.summary, /混合模式/)
+  assert.match(steward.dispatch('overview').summary, /混合模式/)
+  // 分账不互相填充：伙食已花仍是 30，工作用量记录没有进入伙食预算。
+  assert.equal(steward.dispatch('budget_status', { month: '2026-12' }).data.budget.spentCents, 3000)
+  // 换成 tokens 单位 → 不同单位不能相加。
+  steward.dispatch('work_usage_plan_set', { type: 'monthly_reference', unit: 'tokens', monthlyLimit: 5000 })
+  steward.dispatch('work_usage_record', { tokens: 1000, unit: 'tokens' })
+  const tokReview = steward.dispatch('work_usage_review')
+  assert.equal(tokReview.data.mixedSummary.combined.available, false)
+  assert.match(tokReview.data.mixedSummary.combined.reason, /tokens/)
+  assert.match(tokReview.summary, /混合模式/)
+})
+
 test('前日消耗：计划不扣库存，用户确认只扣一次且按到期早优先，跳过不扣，失败原子回滚', (t) => {
   const { steward } = make(t)
   steward.dispatch('inventory_add', { name: '鸡蛋', quantity: 2, unit: '个', expiresAt: '2026-12-30' })

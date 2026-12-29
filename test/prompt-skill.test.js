@@ -30,10 +30,10 @@ test('设计说明写清人格 prompt、业务 skill 与本地配置的分工和
   }
 })
 
-test('技能 1.5 写入人格引用、对话绑定、固定装规格、权限边界、主动提醒与证据质量，且不夹带个人路径', () => {
+test('技能 1.6 写入人格引用、对话绑定、固定装规格、混合模式合计、权限边界、主动提醒与证据质量，且不夹带个人路径', () => {
   const skill = read('skills/whale-home-steward/SKILL.md')
-  assert.match(skill, /version: "1\.5"/)
-  for (const marker of ['完整人格和表达细节见默认角色 prompt', '权限边界', '必须先取得用户明确授权', '工具失败或结果不确定时如实说未完成', '先讲事实，再给一个最小可行建议', '不擅自把新建议变成长期任务', '置信度', '证据位置', '不扫聊天或会话日志', '对话上下文不能猜', 'linkedConversationId', '已绑定的指定对话', '网购生鲜按固定装/固定规格卖', '50g 这种极小量在网购平台很少见']) {
+  assert.match(skill, /version: "1\.6"/)
+  for (const marker of ['完整人格和表达细节见默认角色 prompt', '权限边界', '必须先取得用户明确授权', '工具失败或结果不确定时如实说未完成', '先讲事实，再给一个最小可行建议', '不擅自把新建议变成长期任务', '置信度', '证据位置', '不扫聊天或会话日志', '对话上下文不能猜', 'linkedConversationId', '已绑定的指定对话', '网购生鲜按固定装/固定规格卖', '50g 这种极小量在网购平台很少见', '混合模式下两本账分账记录、一起安排、一起算', 'dashboard.mixedSummary', '暂不能合计']) {
     assert.ok(skill.includes(marker), `技能缺少 ${marker}`)
   }
   for (const personal of ['蓝色大肥鱼之家', '陈立军', '港城北区', 'bluefish-household.md']) {
