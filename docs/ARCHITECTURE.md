@@ -43,6 +43,8 @@
 
 版本支持口径：`package.json` 声明 DSH `>=0.4.0-rc.1 <0.5.0`、Node.js `>=22.5`（原生依赖内置 `node:sqlite` 与 ESM）。当前在 DSH 0.4.0-rc.1 Windows 桌面端运行并验证；Linux/macOS 与其他 DSH 版本未实测。安装/更新后必须完全重启 DSH；刷新或仅重启页面不保证主机端模块换新。
 
+**客户端模块 id 必须等于安装包名。** `client.js` 第一段 `window.__ModuleLoader__.load({ id: '…' })` 的 `id` 要和 DSH 实际加载的包名一致：npm 发布包是 `@survive202001-lab/dsh-home-steward`，本地工作区包名是 `@bluefish/dsh-home-steward`。把发布包文件同步回本地工作区（或反向同步）时**必须同时改回对应包名**；否则 DSH 启动后找不到客户端模块，整个侧边栏「页面」分组和小管家入口会消失，而服务端工具仍然可用。
+
 ## 测试
 
 - `test/core.test.js`：账本、库存、菜谱推荐、采购、备份；
